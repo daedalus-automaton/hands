@@ -3,6 +3,7 @@ module github.com/daedalus-automaton/hands
 go 1.27.2
 
 require (
+	golang.org/x/net v0.60.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.61.0
 )
