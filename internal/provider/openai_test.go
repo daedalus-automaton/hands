@@ -1,0 +1,619 @@
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"testing"
+
+	"github.com/daedalus-automaton/hands/internal/config"
+	"github.com/daedalus-automaton/hands/protocol"
+)
+
+// The chat request is the wire's own shape (§4, D12): Bearer credential,
+// streaming knobs, the forced tool_choice, and the folded conversation.
+func TestOpenAIRequestShape(t *testing.T) {
+	rec := roundTrip(t, openaiCfg(nil), "data: [DONE]\n\n",
+		[]protocol.Message{
+			{Kind: protocol.MessageSystem, Text: "be brief"},
+			{Kind: protocol.MessageUser, Text: "hello"},
+			{Kind: protocol.MessageAssistant, Text: "working", Calls: []protocol.ToolCall{
+				{ID: "c1", Name: "deliver", Args: json.RawMessage(`{"a":1}`)},
+			}},
+			{Kind: protocol.MessageToolResult, CallID: "c1", Text: ""},
+			{Kind: protocol.MessageUser, Text: "close it out"},
+		},
+		[]Tool{{Name: "deliver", Description: "finish", Schema: json.RawMessage(`{"type":"object","properties":{"a":{"type":"number"}}}`)}},
+		"deliver")
+
+	r := rec.req
+	if r.URL.Path != "/v1/chat/completions" {
+		t.Errorf("path %q, want /v1/chat/completions", r.URL.Path)
+	}
+	if got := r.Header.Get("authorization"); got != "Bearer k-test" {
+		t.Errorf("authorization %q, want Bearer k-test", got)
+	}
+	if got := r.Header.Get("content-type"); got != "application/json" {
+		t.Errorf("content-type %q, want application/json", got)
+	}
+	if got := r.Header.Get("accept"); got != "text/event-stream" {
+		t.Errorf("accept %q, want text/event-stream", got)
+	}
+
+	var req struct {
+		Model         string `json:"model"`
+		Stream        bool   `json:"stream"`
+		StreamOptions *struct {
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options"`
+		MaxCompletionTokens int64            `json:"max_completion_tokens"`
+		ReasoningEffort     string           `json:"reasoning_effort"`
+		ToolChoice          map[string]any   `json:"tool_choice"`
+		Tools               []map[string]any `json:"tools"`
+		Messages            []map[string]any `json:"messages"`
+	}
+	mustDecode(t, rec.body, &req)
+	if req.Model != "hands-test" {
+		t.Errorf("model %q, want hands-test", req.Model)
+	}
+	if !req.Stream {
+		t.Error("stream false, want true")
+	}
+	if req.StreamOptions == nil || !req.StreamOptions.IncludeUsage {
+		t.Errorf("stream_options %+v, want include_usage", req.StreamOptions)
+	}
+	if req.MaxCompletionTokens != 16384 {
+		t.Errorf("max_completion_tokens %d, want the 16384 default", req.MaxCompletionTokens)
+	}
+	if req.ReasoningEffort != "" {
+		t.Errorf("reasoning_effort %q sent with the knob unset, want omitted", req.ReasoningEffort)
+	}
+	if got, want := req.ToolChoice, map[string]any{
+		"type":     "function",
+		"function": map[string]any{"name": "deliver"},
+	}; !reflect.DeepEqual(got, want) {
+		t.Errorf("tool_choice %v, want %v", got, want)
+	}
+	if len(req.Tools) != 1 {
+		t.Fatalf("tools: got %d, want 1", len(req.Tools))
+	}
+	tool := req.Tools[0]
+	if tool["type"] != "function" {
+		t.Errorf("tool type %v, want function", tool["type"])
+	}
+	fn, want := tool["function"].(map[string]any), map[string]any{
+		"name":        "deliver",
+		"description": "finish",
+		"parameters": map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"a": map[string]any{"type": "number"}},
+		},
+	}
+	if !reflect.DeepEqual(fn, want) {
+		t.Errorf("function spec %v, want %v", fn, want)
+	}
+
+	// The chat schema requires content on role:"tool" messages even when
+	// the result text is empty: the key is never omitted (unlike its
+	// siblings' omitempty).
+	var raw struct {
+		Messages []map[string]json.RawMessage `json:"messages"`
+	}
+	mustDecode(t, rec.body, &raw)
+	if len(raw.Messages) != 5 {
+		t.Fatalf("messages: got %d, want 5", len(raw.Messages))
+	}
+	toolMsg := raw.Messages[3]
+	if string(toolMsg["role"]) != `"tool"` {
+		t.Fatalf("message 3 role %s, want tool", toolMsg["role"])
+	}
+	if _, ok := toolMsg["content"]; !ok {
+		t.Error("role:\"tool\" message omits the content key with empty result text, want the key present")
+	}
+}
+
+// The folded conversation: system rides role:"system", same-side runs
+// merge, each tool result is its own role:"tool" message.
+func TestOpenAIFoldsMessages(t *testing.T) {
+	tests := []struct {
+		name string
+		conv []protocol.Message
+		want []openaiMessage
+	}{
+		{
+			name: "consecutive user texts merge with a blank line",
+			conv: []protocol.Message{
+				{Kind: protocol.MessageUser, Text: "one"},
+				{Kind: protocol.MessageUser, Text: "two"},
+			},
+			want: []openaiMessage{{Role: "user", Content: "one\n\ntwo"}},
+		},
+		{
+			name: "assistant text and tool_calls share one message",
+			conv: []protocol.Message{
+				{Kind: protocol.MessageAssistant, Text: "calling", Calls: []protocol.ToolCall{
+					{ID: "c1", Name: "read", Args: json.RawMessage(`{"path":"a.go"}`)},
+				}},
+				{Kind: protocol.MessageAssistant, Text: "and again", Calls: []protocol.ToolCall{
+					{ID: "c2", Name: "list"},
+				}},
+			},
+			want: []openaiMessage{{
+				Role:    "assistant",
+				Content: "calling\n\nand again",
+				ToolCalls: []openaiCallOut{
+					{ID: "c1", Type: "function", Function: openaiFnCall{Name: "read", Arguments: `{"path":"a.go"}`}},
+					{ID: "c2", Type: "function", Function: openaiFnCall{Name: "list", Arguments: "{}"}},
+				},
+			}},
+		},
+		{
+			name: "each tool result is its own message keyed by call id",
+			conv: []protocol.Message{
+				{Kind: protocol.MessageAssistant, Calls: []protocol.ToolCall{{ID: "c1", Name: "read"}}},
+				{Kind: protocol.MessageToolResult, CallID: "c1", Text: "file body"},
+				{Kind: protocol.MessageToolResult, CallID: "c1", Text: "second look"},
+			},
+			want: []openaiMessage{
+				{Role: "assistant", ToolCalls: []openaiCallOut{
+					{ID: "c1", Type: "function", Function: openaiFnCall{Name: "read", Arguments: "{}"}},
+				}},
+				{Role: "tool", ToolCallID: "c1", Content: "file body"},
+				{Role: "tool", ToolCallID: "c1", Content: "second look"},
+			},
+		},
+		{
+			name: "mid-conversation system splits the run",
+			conv: []protocol.Message{
+				{Kind: protocol.MessageUser, Text: "u1"},
+				{Kind: protocol.MessageSystem, Text: "s1"},
+				{Kind: protocol.MessageUser, Text: "u2"},
+			},
+			want: []openaiMessage{
+				{Role: "user", Content: "u1"},
+				{Role: "system", Content: "s1"},
+				{Role: "user", Content: "u2"},
+			},
+		},
+		{
+			name: "missing call ids are synthesized in order",
+			conv: []protocol.Message{
+				{Kind: protocol.MessageAssistant, Calls: []protocol.ToolCall{
+					{Name: "a"},
+					{ID: "kept", Name: "b"},
+					{Name: "c"},
+				}},
+			},
+			want: []openaiMessage{{
+				Role: "assistant",
+				ToolCalls: []openaiCallOut{
+					{ID: "synth_0", Type: "function", Function: openaiFnCall{Name: "a", Arguments: "{}"}},
+					{ID: "kept", Type: "function", Function: openaiFnCall{Name: "b", Arguments: "{}"}},
+					{ID: "synth_1", Type: "function", Function: openaiFnCall{Name: "c", Arguments: "{}"}},
+				},
+			}},
+		},
+		{
+			name: "deviant tool arguments degrade to an empty object",
+			conv: []protocol.Message{
+				{Kind: protocol.MessageAssistant, Calls: []protocol.ToolCall{
+					{ID: "c1", Name: "x", Args: json.RawMessage(`not json`)},
+				}},
+			},
+			want: []openaiMessage{{
+				Role: "assistant",
+				ToolCalls: []openaiCallOut{
+					{ID: "c1", Type: "function", Function: openaiFnCall{Name: "x", Arguments: "{}"}},
+				},
+			}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := roundTrip(t, openaiCfg(nil), "data: [DONE]\n\n", tt.conv, nil, "")
+			var req openaiRequest
+			mustDecode(t, rec.body, &req)
+			if !reflect.DeepEqual(req.Messages, tt.want) {
+				t.Errorf("messages:\n got %#v\nwant %#v", req.Messages, tt.want)
+			}
+		})
+	}
+}
+
+// Wire knobs map per wire: thinking on is the effort dial at its middle
+// step; no key means no credential header.
+func TestOpenAIKnobs(t *testing.T) {
+	t.Run("thinking on maps to medium effort", func(t *testing.T) {
+		rec := roundTrip(t, openaiCfg(func(c *config.Provider) { c.Thinking = "on" }), "data: [DONE]\n\n",
+			[]protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+		var req struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+		}
+		mustDecode(t, rec.body, &req)
+		if req.ReasoningEffort != "medium" {
+			t.Errorf("reasoning_effort %q, want medium", req.ReasoningEffort)
+		}
+	})
+
+	t.Run("configured output ceiling is honored", func(t *testing.T) {
+		rec := roundTrip(t, openaiCfg(func(c *config.Provider) { c.MaxOutputTokens = 512 }), "data: [DONE]\n\n",
+			[]protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+		var req struct {
+			MaxCompletionTokens int64 `json:"max_completion_tokens"`
+		}
+		mustDecode(t, rec.body, &req)
+		if req.MaxCompletionTokens != 512 {
+			t.Errorf("max_completion_tokens %d, want 512", req.MaxCompletionTokens)
+		}
+	})
+
+	t.Run("no key means no credential header", func(t *testing.T) {
+		rec := roundTrip(t, openaiCfg(func(c *config.Provider) { c.Key = "" }), "data: [DONE]\n\n",
+			[]protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+		if got := rec.req.Header.Get("authorization"); got != "" {
+			t.Errorf("authorization %q sent with no key configured", got)
+		}
+	})
+
+	t.Run("empty or invalid tool schema degrades to a bare object", func(t *testing.T) {
+		rec := roundTrip(t, openaiCfg(nil), "data: [DONE]\n\n",
+			[]protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, []Tool{
+				{Name: "no_schema"},
+				{Name: "bad_schema", Schema: json.RawMessage(`not json`)},
+			}, "")
+		var req struct {
+			Tools []struct {
+				Function openaiFnSpec `json:"function"`
+			} `json:"tools"`
+		}
+		mustDecode(t, rec.body, &req)
+		if len(req.Tools) != 2 {
+			t.Fatalf("tools: got %d, want 2", len(req.Tools))
+		}
+		for i, tool := range req.Tools {
+			if string(tool.Function.Parameters) != `{"type":"object"}` {
+				t.Errorf("tool %d parameters %s, want the bare object", i, tool.Function.Parameters)
+			}
+		}
+	})
+}
+
+// The happy stream: text and thinking deltas as they arrive, tool-call
+// shards accumulated into one complete call, usage from the usage chunk,
+// [DONE] closing it out. A malformed chunk degrades silently (§2.1).
+func TestOpenAIStreamHappyPath(t *testing.T) {
+	body := `data: {"choices":[{"delta":{"role":"assistant","content":"Hel"}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"content":"lo"}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}` + "\n\n" +
+		"{ not json }\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"deliver","arguments":"{\"a\":"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n" +
+		`data: {"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n" +
+		"data: [DONE]\n\n"
+
+	p, srv := startOpenAI(t, body)
+	defer srv.Close()
+	setURL(t, p, srv.URL)
+
+	ch, err := p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	evs := collect(t, ch)
+
+	want := []WireEvent{
+		{Kind: WireText, Text: "Hel"},
+		{Kind: WireText, Text: "lo"},
+		{Kind: WireThinking, Text: "hmm"},
+		{Kind: WireToolCall, Call: protocol.ToolCall{ID: "call_1", Name: "deliver", Args: json.RawMessage(`{"a":1}`)}},
+		{Kind: WireUsage, Usage: Usage{InputTokens: 10, OutputTokens: 5, CostSource: CostTokensOnly}},
+	}
+	if len(evs) != len(want) {
+		t.Fatalf("got %d events, want %d:\n%+v", len(evs), len(want), evs)
+	}
+	for i := range want {
+		if !reflect.DeepEqual(evs[i], want[i]) {
+			t.Errorf("event %d:\n got %#v\nwant %#v", i, evs[i], want[i])
+		}
+	}
+}
+
+// Many compatible providers omit the [DONE] sentinel: a stream that ends
+// without it still finishes — calls and usage emitted, channel closed.
+func TestOpenAIStreamWithoutDoneSentinel(t *testing.T) {
+	body := `data: {"choices":[{"delta":{"content":"answer"}}]}` + "\n\n" +
+		`data: {"usage":{"prompt_tokens":3,"completion_tokens":2}}` + "\n\n"
+
+	p, srv := startOpenAI(t, body)
+	defer srv.Close()
+	setURL(t, p, srv.URL)
+
+	ch, err := p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	evs := collect(t, ch)
+	want := []WireEvent{
+		{Kind: WireText, Text: "answer"},
+		{Kind: WireUsage, Usage: Usage{InputTokens: 3, OutputTokens: 2, CostSource: CostTokensOnly}},
+	}
+	if !reflect.DeepEqual(evs, want) {
+		t.Errorf("events:\n got %+v\nwant %+v", evs, want)
+	}
+}
+
+// The usage chunk's variants: provider-reported cost wins over the price
+// table (§3.4); cached tokens ride prompt_tokens_details; a table computes
+// when nothing is reported.
+func TestOpenAIStreamUsageSources(t *testing.T) {
+	prices := Prices{"hands-test": {Input: 3, Output: 15}}
+
+	t.Run("reported cost and cached tokens", func(t *testing.T) {
+		body := `data: {"usage":{"prompt_tokens":100,"completion_tokens":20,"cost":0.07,` +
+			`"prompt_tokens_details":{"cached_tokens":40}}}` + "\n\ndata: [DONE]\n\n"
+		u := streamUsage(t, body, prices)
+		if u.CostSource != CostReported || u.CostDollars != 0.07 {
+			t.Errorf("cost %.4f/%s, want 0.0700/reported", u.CostDollars, u.CostSource)
+		}
+		if u.CacheReadTokens != 40 {
+			t.Errorf("cache read %d, want 40", u.CacheReadTokens)
+		}
+		if u.InputTokens != 100 || u.OutputTokens != 20 {
+			t.Errorf("tokens %d/%d, want 100/20", u.InputTokens, u.OutputTokens)
+		}
+	})
+
+	t.Run("price table when nothing reported", func(t *testing.T) {
+		body := `data: {"usage":{"prompt_tokens":100,"completion_tokens":20}}` + "\n\ndata: [DONE]\n\n"
+		u := streamUsage(t, body, prices)
+		if u.CostSource != CostPriceTable {
+			t.Fatalf("cost source %s, want price_table", u.CostSource)
+		}
+		// (100*3 + 20*15) / 1e6 = 0.0006
+		if u.CostDollars != 0.0006 {
+			t.Errorf("cost %.9f, want 0.0006", u.CostDollars)
+		}
+	})
+
+	t.Run("price table bills cached tokens disjointly, totals stay raw", func(t *testing.T) {
+		// prompt_tokens includes the cached subset on this wire, so the
+		// table bills (prompt−cached) at the input rate plus cached at the
+		// read rate — while the emitted event keeps the raw totals.
+		body := `data: {"usage":{"prompt_tokens":100,"completion_tokens":30,` +
+			`"prompt_tokens_details":{"cached_tokens":40}}}` + "\n\ndata: [DONE]\n\n"
+		u := streamUsage(t, body, Prices{"hands-test": {Input: 3, Output: 10, CacheRead: 0.3}})
+		if u.CostSource != CostPriceTable {
+			t.Fatalf("cost source %s, want price_table", u.CostSource)
+		}
+		// (100−40)*3 + 30*10 + 40*0.3, per 1e6 = 0.000492
+		if math.Abs(u.CostDollars-0.000492) > 1e-9 {
+			t.Errorf("cost %.9f, want 0.000492", u.CostDollars)
+		}
+		if u.InputTokens != 100 || u.OutputTokens != 30 || u.CacheReadTokens != 40 {
+			t.Errorf("raw totals %d/%d/cached %d, want 100/30/40 untouched by the cost math", u.InputTokens, u.OutputTokens, u.CacheReadTokens)
+		}
+	})
+
+	t.Run("cached exceeding prompt clamps the basis, never negative money", func(t *testing.T) {
+		body := `data: {"usage":{"prompt_tokens":100,"completion_tokens":30,` +
+			`"prompt_tokens_details":{"cached_tokens":150}}}` + "\n\ndata: [DONE]\n\n"
+		u := streamUsage(t, body, Prices{"hands-test": {Input: 3, Output: 10, CacheRead: 0.3}})
+		if u.CostSource != CostPriceTable {
+			t.Fatalf("cost source %s, want price_table", u.CostSource)
+		}
+		// basis input clamps to 0: 0*3 + 30*10 + 150*0.3, per 1e6 = 0.000345
+		if math.Abs(u.CostDollars-0.000345) > 1e-9 {
+			t.Errorf("cost %.9f, want 0.000345", u.CostDollars)
+		}
+		if u.InputTokens != 100 || u.CacheReadTokens != 150 {
+			t.Errorf("raw totals input %d/cached %d, want 100/150 untouched by the clamp", u.InputTokens, u.CacheReadTokens)
+		}
+	})
+}
+
+// An in-stream error chunk surfaces as one typed WireFail; quota
+// exhaustion is its own class (§2.1), and a numeric code falls back to
+// the error type.
+func TestOpenAIStreamErrorChunk(t *testing.T) {
+	tests := []struct {
+		name    string
+		chunk   string
+		want    error
+		wantStr string
+	}{
+		{
+			name:    "quota exhaustion by code",
+			chunk:   `{"error":{"message":"out of quota","type":"insufficient_quota","code":"insufficient_quota"}}`,
+			want:    protocol.ErrAPIExhausted,
+			wantStr: "insufficient_quota",
+		},
+		{
+			name:    "numeric code falls back to type",
+			chunk:   `{"error":{"message":"bad","type":"invalid_request_error","code":123}}`,
+			want:    protocol.ErrTerminal,
+			wantStr: "invalid_request_error",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := `data: {"choices":[{"delta":{"content":"partial"}}]}` + "\n\n" +
+				"data: " + tt.chunk + "\n\n"
+			p, srv := startOpenAI(t, body)
+			defer srv.Close()
+			setURL(t, p, srv.URL)
+
+			ch, err := p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+			if err != nil {
+				t.Fatalf("Stream: %v", err)
+			}
+			evs := collect(t, ch)
+			if len(evs) != 2 || evs[0].Kind != WireText || evs[1].Kind != WireFail {
+				t.Fatalf("got %+v, want the text delta then WireFail", evs)
+			}
+			assertClass(t, evs[1].Err, tt.want)
+			var we *WireError
+			if !errors.As(evs[1].Err, &we) || we.Kind != tt.wantStr {
+				t.Fatalf("error detail: %#v, want kind %q", evs[1].Err, tt.wantStr)
+			}
+		})
+	}
+}
+
+// Deviant content shapes degrade, never crash (§2.1): a parts list joins,
+// null carries nothing, and tool arguments may arrive as a whole object.
+func TestOpenAIStreamDeviantShapes(t *testing.T) {
+	body := `data: {"choices":[{"delta":{"content":[{"text":"a"},{"text":"b"}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"content":null}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"deliver","arguments":{"x":1}}}]}}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+
+	p, srv := startOpenAI(t, body)
+	defer srv.Close()
+	setURL(t, p, srv.URL)
+
+	ch, err := p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	evs := collect(t, ch)
+	want := []WireEvent{
+		{Kind: WireText, Text: "ab"},
+		{Kind: WireToolCall, Call: protocol.ToolCall{ID: "c1", Name: "deliver", Args: json.RawMessage(`{"x":1}`)}},
+	}
+	if !reflect.DeepEqual(evs, want) {
+		t.Errorf("events:\n got %+v\nwant %+v", evs, want)
+	}
+}
+
+// Calls are keyed by index while streaming and emitted in index order at
+// finish, whatever order the shards rode in.
+func TestOpenAIStreamCallsSortedByIndex(t *testing.T) {
+	body := `data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"second","arguments":"{}"}}]}}]}` + "\n\n" +
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"first","arguments":"{}"}}]}}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+
+	p, srv := startOpenAI(t, body)
+	defer srv.Close()
+	setURL(t, p, srv.URL)
+
+	ch, err := p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	evs := collect(t, ch)
+	if len(evs) != 2 || evs[0].Kind != WireToolCall || evs[1].Kind != WireToolCall {
+		t.Fatalf("got %+v, want two tool calls", evs)
+	}
+	if evs[0].Call.ID != "call_1" || evs[1].Call.ID != "call_2" {
+		t.Errorf("call order %s then %s, want index order call_1 then call_2", evs[0].Call.ID, evs[1].Call.ID)
+	}
+}
+
+// A provider that never sends a usage chunk yields no usage event; the
+// calls still arrive.
+func TestOpenAIStreamNoUsageChunk(t *testing.T) {
+	body := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"deliver","arguments":"{}"}}]}}]}` + "\n\n" +
+		"data: [DONE]\n\n"
+
+	p, srv := startOpenAI(t, body)
+	defer srv.Close()
+	setURL(t, p, srv.URL)
+
+	ch, err := p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	evs := collect(t, ch)
+	if len(evs) != 1 || evs[0].Kind != WireToolCall {
+		t.Fatalf("got %+v, want exactly the tool call and no usage", evs)
+	}
+}
+
+// A 200 that is not SSE is a deviant gateway answering in prose: its body
+// is classified instead of parsing garbage (§2.1).
+func TestOpenAINonSSE200(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want error
+	}{
+		{"quota error classified by code", `{"error":{"message":"no funds","type":"insufficient_quota","code":"insufficient_quota"}}`, protocol.ErrAPIExhausted},
+		{"prose body falls back to the status", `<html>gateway mush</html>`, protocol.ErrTerminal},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := New(openaiCfg(nil), nil)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/plain")
+				io.WriteString(w, tt.body)
+			}))
+			defer srv.Close()
+			setURL(t, p, srv.URL)
+
+			_, err = p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+			if err == nil {
+				t.Fatal("Stream succeeded on a non-SSE 200, want a typed error")
+			}
+			assertClass(t, err, tt.want)
+		})
+	}
+}
+
+// startOpenAI builds an openai Provider whose server answers every request
+// with body as SSE.
+func startOpenAI(t *testing.T, body string) (Provider, *httptest.Server) {
+	t.Helper()
+	p, err := New(openaiCfg(nil), nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, body)
+	}))
+	t.Cleanup(srv.Close)
+	return p, srv
+}
+
+// streamUsage runs one stream and returns its usage event.
+func streamUsage(t *testing.T, body string, prices Prices) Usage {
+	t.Helper()
+	p, err := New(openaiCfg(nil), prices)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	setURL(t, p, srv.URL)
+
+	ch, err := p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	var got *Usage
+	for _, ev := range collect(t, ch) {
+		if ev.Kind == WireUsage {
+			if got != nil {
+				t.Fatal("two usage events in one stream")
+			}
+			u := ev.Usage
+			got = &u
+		}
+	}
+	if got == nil {
+		t.Fatal("no usage event in the stream")
+	}
+	return *got
+}

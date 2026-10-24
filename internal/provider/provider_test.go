@@ -1,0 +1,286 @@
+package provider
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/daedalus-automaton/hands/internal/config"
+	"github.com/daedalus-automaton/hands/protocol"
+)
+
+// New validates the knobs it re-checks per request (§4): a model and a
+// known type are required, with no silent default.
+func TestNewValidation(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  config.Provider
+		want string
+	}{
+		{"model required", config.Provider{Type: "anthropic"}, "model is required"},
+		{"type required", config.Provider{Model: "m"}, "type is required"},
+		{"type must be a known wire", config.Provider{Model: "m", Type: "gemini"}, "unknown type"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := New(tt.cfg, nil)
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("New(%+v): err %v, want it to mention %q", tt.cfg, err, tt.want)
+			}
+		})
+	}
+}
+
+// Each wire face targets its provider's endpoint: the documented default
+// when no URL is set, the caller's base (trailing slash trimmed) otherwise.
+func TestNewEndpointDefaults(t *testing.T) {
+	p, err := New(config.Provider{Type: "anthropic", Model: "m"}, nil)
+	if err != nil {
+		t.Fatalf("New anthropic: %v", err)
+	}
+	if got := p.(*anthropicWire).url; got != "https://api.anthropic.com/v1/messages" {
+		t.Errorf("anthropic default url %q", got)
+	}
+
+	p, err = New(config.Provider{Type: "openai", Model: "m"}, nil)
+	if err != nil {
+		t.Fatalf("New openai: %v", err)
+	}
+	if got := p.(*openaiWire).url; got != "https://api.openai.com/v1/chat/completions" {
+		t.Errorf("openai default url %q", got)
+	}
+
+	p, err = New(config.Provider{Type: "anthropic", Model: "m", URL: "http://proxy.local/"}, nil)
+	if err != nil {
+		t.Fatalf("New custom: %v", err)
+	}
+	if got := p.(*anthropicWire).url; got != "http://proxy.local/v1/messages" {
+		t.Errorf("custom url %q, want trimmed base + wire path", got)
+	}
+}
+
+// The per-request ceiling is always bounded: zero config still means ten
+// minutes, never unlimited (§2.1).
+func TestRequestTimeoutDefault(t *testing.T) {
+	if got := requestTimeout(0); got != 10*time.Minute {
+		t.Errorf("requestTimeout(0) = %s, want the 10m ceiling", got)
+	}
+	if got := requestTimeout(-5); got != 10*time.Minute {
+		t.Errorf("requestTimeout(-5) = %s, want the 10m ceiling", got)
+	}
+	if got := requestTimeout(480_000); got != 8*time.Minute {
+		t.Errorf("requestTimeout(480000) = %s, want 8m", got)
+	}
+	zero := wire{cfg: config.Provider{}}
+	if got := zero.maxOutput(); got != 16384 {
+		t.Errorf("maxOutput() zero config = %d, want the 16384 default", got)
+	}
+	capped := wire{cfg: config.Provider{MaxOutputTokens: 2048}}
+	if got := capped.maxOutput(); got != 2048 {
+		t.Errorf("maxOutput() = %d, want 2048", got)
+	}
+}
+
+// Stream's preconditions reject before any request leaves: an empty
+// conversation, or a forced tool that was never offered.
+func TestStreamPreconditions(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sseEvent("message_stop", `{}`))
+	}))
+	defer srv.Close()
+
+	p, err := New(anthropicCfg(nil), nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	setURL(t, p, srv.URL)
+
+	conv := []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}
+	tools := []Tool{{Name: "deliver"}}
+
+	if _, err := p.Stream(context.Background(), nil, tools, ""); err == nil {
+		t.Error("empty conversation accepted, want an error")
+	}
+	if _, err := p.Stream(context.Background(), conv, tools, "absent"); err == nil {
+		t.Error("forced tool outside the offered set accepted, want an error")
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("precondition failures hit the server %d times, want 0", got)
+	}
+
+	ch, err := p.Stream(context.Background(), conv, tools, "deliver")
+	if err != nil {
+		t.Fatalf("Stream with a valid force: %v", err)
+	}
+	collect(t, ch)
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("server hits after a valid Stream: %d, want 1", got)
+	}
+}
+
+// A retriable transport failure retries: the first connection dies, the
+// second attempt completes the round (§2.1).
+func TestRetryRecoversFromTransportError(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&hits, 1) == 1 {
+			conn, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Errorf("hijack: %v", err)
+				return
+			}
+			conn.Close() // kill the connection mid-request
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sseEvent("message_stop", `{}`))
+	}))
+	defer srv.Close()
+
+	p, err := New(anthropicCfg(nil), nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	setURL(t, p, srv.URL)
+
+	ch, err := p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err != nil {
+		t.Fatalf("Stream after a killed first attempt: %v", err)
+	}
+	collect(t, ch)
+	if got := atomic.LoadInt32(&hits); got != 2 {
+		t.Fatalf("hits %d, want 2 (one failed attempt, one recovery)", got)
+	}
+}
+
+// Retries are bounded at 4 attempts, and the last retriable failure —
+// with its stated Retry-After — is what surfaces (§2.1).
+func TestRetryExhaustionIsBounded(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"slow down"}}`)
+	}))
+	defer srv.Close()
+
+	p, err := New(anthropicCfg(nil), nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	setURL(t, p, srv.URL)
+
+	_, err = p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err == nil {
+		t.Fatal("Stream succeeded against a wire that always rate-limits")
+	}
+	if got := atomic.LoadInt32(&hits); got != 4 {
+		t.Fatalf("hits %d, want exactly 4 attempts", got)
+	}
+	assertClass(t, err, protocol.ErrRetriable)
+	var we *WireError
+	if !errors.As(err, &we) {
+		t.Fatalf("error %v is not a *WireError", err)
+	}
+	if we.Status != 429 || we.Kind != "rate_limit_error" || we.After != time.Second {
+		t.Fatalf("failure detail: status %d kind %q after %s, want 429/rate_limit_error/1s", we.Status, we.Kind, we.After)
+	}
+}
+
+// A terminal status fails at once — no retries on a request the provider
+// will answer the same way every time — with its class decided by status
+// or body type (§2.1).
+func TestTerminalStatusesFailAtOnce(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		body    string
+		want    error
+		wantStr string
+	}{
+		{"oversized prompt by status", http.StatusRequestEntityTooLarge, `too large`, protocol.ErrContextWindow, ""},
+		{"billing by status", http.StatusPaymentRequired, `pay up`, protocol.ErrAPIExhausted, ""},
+		{"bad request classified by body type", http.StatusBadRequest,
+			`{"error":{"type":"invalid_request_error","message":"bad role order"}}`,
+			protocol.ErrTerminal, "invalid_request_error"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var hits int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				atomic.AddInt32(&hits, 1)
+				w.WriteHeader(tt.status)
+				io.WriteString(w, tt.body)
+			}))
+			defer srv.Close()
+
+			p, err := New(anthropicCfg(nil), nil)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			setURL(t, p, srv.URL)
+
+			_, err = p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+			if err == nil {
+				t.Fatalf("status %d accepted", tt.status)
+			}
+			assertClass(t, err, tt.want)
+			var we *WireError
+			if !errors.As(err, &we) || we.Status != tt.status {
+				t.Fatalf("failure %v does not carry status %d", err, tt.status)
+			}
+			if tt.wantStr != "" && we.Kind != tt.wantStr {
+				t.Errorf("kind %q, want %q from the body", we.Kind, tt.wantStr)
+			}
+			if got := atomic.LoadInt32(&hits); got != 1 {
+				t.Errorf("hits %d, want exactly 1 (no retries)", got)
+			}
+		})
+	}
+}
+
+// A stated Retry-After is honored up to the ceiling, and canceling during
+// that wait ends promptly as a terminal error carrying the cancellation —
+// a dead caller cannot hang out a 60-second wait (§2.1, §2.8).
+func TestRetryWaitHonorsCancel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(http.StatusTooManyRequests)
+		io.WriteString(w, `{"error":{"type":"rate_limit_error","message":"come back later"}}`)
+	}))
+	defer srv.Close()
+
+	p, err := New(anthropicCfg(nil), nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	setURL(t, p, srv.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err = p.Stream(ctx, []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err == nil {
+		t.Fatal("Stream returned after cancellation with no error")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("cancellation took %s to surface, want promptly", elapsed)
+	}
+	assertClass(t, err, protocol.ErrTerminal)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error %v does not carry context.Canceled", err)
+	}
+}
