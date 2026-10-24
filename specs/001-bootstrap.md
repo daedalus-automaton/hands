@@ -116,7 +116,7 @@ hands/
   internal/tools/     tool set, resolver/jail, notebook, delivery, webfetch
   internal/session/   session store (single sqlite DB), tokens, export
   internal/context/   pre-fill, skills, import, assembly order
-  internal/protocol/  event + request types shared by every integration form
+  protocol/           event + request types shared by every integration form
   internal/config/    config.yaml load
 ```
 
@@ -248,7 +248,7 @@ Three identifiers, each with one job:
 - **The repository is data:** read-only default; the model never executes anything — no shell, no exec; refusals are reasons, not errors.
 - **The worktree is the only canvas:** the resolver rule set is the contract, enforced per call — the tool surface reads and writes the worktree and nothing else; changes reach the caller only as the worktree diff, findings only as protocol events.
 - **Strong typing end-to-end:** structs up to the terminal render; no positional arrays, no magic indices, no string-matched error handling.
-- **stdlib first, few named exceptions:** no vendor SDKs — the wire formats are fully owned; the deliberate dependencies are `modernc.org/sqlite` (session store), `golang.org/x/net/html` (webfetch page extraction — the Go team's extended stdlib), and `coder/websocket` (the §5.1 serve transport). Nothing else.
+- **stdlib first, few named exceptions:** no vendor SDKs — the wire formats are fully owned; the deliberate dependencies are `gopkg.in/yaml.v3` (config load, in use from phase 1), `modernc.org/sqlite` (session store), `golang.org/x/net/html` (webfetch page extraction — the Go team's extended stdlib), and `coder/websocket` (the §5.1 serve transport). Nothing else.
 - **Standalone-first:** every feature runnable as `hands round` with a prompt file and a config; the first consumer is the first customer — not the owner.
 - **Unattended by design; sandboxing is the user's job:** hands never prompts for permission mid-round (headless `--dangerously-skip-permissions` semantics); the path jail confines, it does not sandbox — a secure deployment wraps hands in a sandbox the operator provides.
 
@@ -333,8 +333,8 @@ Consumer-side concerns — how a caller adopts hands, what it retires when it do
 
 Ordered steps:
 
-1. Bootstrap the hands repo as the org's first repo (D4); §3.1 layout; `go.mod` with `modernc.org/sqlite` only.
-2. `internal/protocol`: request/event structs, typed error values, event `seq` (D10) — no imports of other internal packages.
+1. Bootstrap the hands repo as the org's first repo (D4); §3.1 layout; `go.mod` gains dependencies only as they come into use — `gopkg.in/yaml.v3` (config load) first, `modernc.org/sqlite` with the session store.
+2. `protocol` (top-level: embedders must be able to import it, so it cannot live under `internal/`): request/event structs, typed error values, event `seq` (D10) — no imports of other internal packages.
 3. `internal/config`: provider-only YAML (§4), load errors per the per-wire-knob rule.
 4. `internal/provider`: both wire faces (D12), each with streaming, tool-call shard accumulation, retry/backoff/`Retry-After`, typed errors, usage; land them in whichever order ships first.
 5. `internal/tools`: resolver (§2.3), read set + notebook + delivery; `edit`/`write`; `webfetch` (x/net extraction).

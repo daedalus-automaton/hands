@@ -1,0 +1,207 @@
+package config_test
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/daedalus-automaton/hands/internal/config"
+)
+
+// writeConfig writes content to a config.yaml in a fresh temp dir and
+// returns its path.
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	return path
+}
+
+func TestLoadMinimalAppliesDefaults(t *testing.T) {
+	c, err := config.Load(writeConfig(t, "provider:\n  type: anthropic\n"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if c.Provider.Type != "anthropic" {
+		t.Errorf("provider.type = %q, want anthropic", c.Provider.Type)
+	}
+	// §4: warn_frac 0.70 is the built-in warning threshold when unset.
+	if c.Run.WarnFrac != 0.70 {
+		t.Errorf("run.warn_frac = %v, want default 0.70", c.Run.WarnFrac)
+	}
+	// thinking unset stays the provider-default empty string, never "off".
+	if c.Provider.Thinking != "" {
+		t.Errorf("provider.thinking = %q, want empty", c.Provider.Thinking)
+	}
+}
+
+func TestLoadFullKeepsValues(t *testing.T) {
+	content := `
+provider:
+  type: openai
+  url: https://api.openai.com/v1
+  key: sk-test
+  model: gpt-test
+  timeout_ms: 480000
+  context_tokens: 200000
+  max_output_tokens: 16384
+  thinking: "off"
+context:
+  import: [claude, agents]
+run:
+  budget_usd_cents: 500
+  warn_frac: 0.5
+`
+	c, err := config.Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	want := config.Config{
+		Provider: config.Provider{
+			Type:            "openai",
+			URL:             "https://api.openai.com/v1",
+			Key:             "sk-test",
+			Model:           "gpt-test",
+			TimeoutMS:       480000,
+			ContextTokens:   200000,
+			MaxOutputTokens: 16384,
+			Thinking:        "off",
+		},
+		Context: config.Context{Import: []string{"claude", "agents"}},
+		Run:     config.Run{BudgetUSDCents: 500, WarnFrac: 0.5},
+	}
+	if !reflect.DeepEqual(c, want) {
+		t.Errorf("loaded config:\n got %+v\nwant %+v", c, want)
+	}
+}
+
+// An explicit warn_frac of 0 is indistinguishable from an unset one and
+// takes the default (§2.5: zero means "use the configured default", never
+// unlimited).
+func TestLoadExplicitZeroWarnFracUsesDefault(t *testing.T) {
+	c, err := config.Load(writeConfig(t, "provider:\n  type: anthropic\nrun:\n  warn_frac: 0\n"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if c.Run.WarnFrac != 0.70 {
+		t.Errorf("run.warn_frac = %v, want default 0.70", c.Run.WarnFrac)
+	}
+}
+
+// Boundary values are valid: warn_frac 1 is kept (not defaulted away), and
+// thinking "on" loads.
+func TestLoadBoundaryValues(t *testing.T) {
+	c, err := config.Load(writeConfig(t, "provider:\n  type: anthropic\n  thinking: on\nrun:\n  warn_frac: 1\n"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if c.Provider.Thinking != "on" {
+		t.Errorf("provider.thinking = %q, want on", c.Provider.Thinking)
+	}
+	if c.Run.WarnFrac != 1 {
+		t.Errorf("run.warn_frac = %v, want 1", c.Run.WarnFrac)
+	}
+}
+
+// Validation errors name the offending knob (§4: load errors per the
+// per-wire-knob rule). wantErr is a substring of hands's own error text.
+func TestLoadValidationErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"empty file", "", "provider.type"},
+		{"missing type", "provider:\n  url: https://x\n", "provider.type"},
+		{"unknown type", "provider:\n  type: gemini\n", "provider.type"},
+		{"unknown thinking", "provider:\n  type: anthropic\n  thinking: maybe\n", "provider.thinking"},
+		{"negative warn_frac", "provider:\n  type: anthropic\nrun:\n  warn_frac: -0.1\n", "run.warn_frac"},
+		{"warn_frac above one", "provider:\n  type: anthropic\nrun:\n  warn_frac: 1.5\n", "run.warn_frac"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := config.Load(writeConfig(t, tt.content))
+			if err == nil {
+				t.Fatalf("load succeeded with %+v, want error naming %q", c, tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Errorf("error %q does not name %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// Strict decoding is the per-wire-knob rule: a knob outside the provider
+// struct — a one-wire knob, a typo, a pruned block — is a load error, and
+// the file loads whole or not at all (zero config on failure).
+func TestLoadRejectsUnknownFields(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{"unknown top-level field", "provider:\n  type: anthropic\nroles:\n  dev: x\n"},
+		{"unknown provider knob", "provider:\n  type: anthropic\n  known_goats: 1\n"},
+		{"unknown run knob", "provider:\n  type: anthropic\nrun:\n  parallel: 4\n"},
+		{"unknown context knob", "provider:\n  type: anthropic\ncontext:\n  depth: 3\n"},
+		{"pruned serve block", "provider:\n  type: anthropic\nserve:\n  addr: :8080\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := config.Load(writeConfig(t, tt.content))
+			if err == nil {
+				t.Fatalf("load succeeded with %+v, want unknown-field error", c)
+			}
+			if !reflect.DeepEqual(c, config.Config{}) {
+				t.Errorf("failed load must return the zero config, got %+v", c)
+			}
+		})
+	}
+}
+
+// Anything after the first document is rejected, never silently ignored.
+func TestLoadRejectsMultiDocument(t *testing.T) {
+	content := "provider:\n  type: anthropic\n---\nprovider:\n  type: openai\n"
+	if _, err := config.Load(writeConfig(t, content)); err == nil {
+		t.Fatal("load succeeded for a multi-document file, want error")
+	}
+}
+
+func TestLoadRejectsMalformedYAML(t *testing.T) {
+	if _, err := config.Load(writeConfig(t, "{{{\n")); err == nil {
+		t.Fatal("load succeeded for malformed YAML, want error")
+	}
+}
+
+// A malformed document after the first is still a load error — the second
+// Decode must surface it, not swallow it.
+func TestLoadRejectsMalformedSecondDocument(t *testing.T) {
+	content := "provider:\n  type: anthropic\n---\n{{{"
+	if _, err := config.Load(writeConfig(t, content)); err == nil {
+		t.Fatal("load succeeded with a malformed second document, want error")
+	}
+}
+
+// Trailing comments and blank lines are stream end, not a second document.
+func TestLoadAcceptsTrailingComments(t *testing.T) {
+	content := "provider:\n  type: anthropic  # inline comment\n\n# trailing comment\n\n"
+	if _, err := config.Load(writeConfig(t, content)); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+}
+
+// A missing file is a not-exist failure the caller can classify.
+func TestLoadMissingFile(t *testing.T) {
+	_, err := config.Load(filepath.Join(t.TempDir(), "absent.yaml"))
+	if err == nil {
+		t.Fatal("load succeeded for a missing file, want error")
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing-file error %v must match fs.ErrNotExist", err)
+	}
+}

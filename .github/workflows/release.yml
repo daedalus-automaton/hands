@@ -1,0 +1,86 @@
+name: release
+
+# D15: versioning is automated, never hand-tagged. The merged branch's
+# finger prefix decides the bump and this workflow stamps the tag and
+# release notes. An x bump never crosses a finger: each finger patches
+# along its own line, and the line itself only changes by merging a
+# different finger.
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      # Check out the commit that actually landed on the base branch,
+      # under every merge strategy — GITHUB_SHA is not guaranteed to be
+      # it on a `closed` pull_request event.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+
+      - name: Decide the bump from the finger prefix
+        id: finger
+        env:
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          case "$BRANCH" in
+            pinky-finger/*) line="0.0"; start="0.0.1" ;;
+            ring-finger/*)  line="0.1"; start="0.1.0" ;;
+            index-finger/*) line="1.0"; start="1.0.0" ;;
+            *) echo "::notice::$BRANCH carries no finger prefix — no release"; exit 0 ;;
+          esac
+          # Count within the finger's own line only: the highest tag of
+          # another line must not steer this line's arithmetic, and a
+          # line's first release is its start version.
+          latest=$(git tag -l "$line.*" --sort=-v:refname | head -1)
+          case "$line" in
+            0.0) pat='^0\.0\.([0-9]+)$' ;;
+            0.1) pat='^0\.1\.([0-9]+)$' ;;
+            1.0) pat='^1\.0\.([0-9]+)$' ;;
+          esac
+          tag="$start"
+          if [[ $latest =~ $pat ]]; then
+            tag="$line.$(( BASH_REMATCH[1] + 1 ))"
+          fi
+          echo "finger $BRANCH: ${latest:-none} -> $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Tag and release
+        if: steps.finger.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.finger.outputs.tag }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: gh release create "$TAG" --target "$SHA" --generate-notes --title "hands $TAG"
+
+      # The README release badge is self-contained: this repo's own SVG,
+      # refreshed on the default branch after a release.
+      - name: Release badge
+        if: steps.finger.outputs.tag != ''
+        env:
+          TAG: ${{ steps.finger.outputs.tag }}
+          BASE: ${{ github.event.pull_request.base.ref }}
+        run: |
+          git pull --ff-only origin "$BASE"
+          w=$((116 + ${#TAG} * 6))
+          printf '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="20" role="img" aria-label="release: %s"><rect width="%d" height="20" fill="#6f42c1"/><text x="%d" y="14" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" fill="#fff" text-anchor="middle">release: %s</text></svg>\n' \
+            "$w" "$TAG" "$w" "$((w / 2))" "$TAG" > release.svg
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add release.svg
+          # checkout leaves HEAD detached; push by explicit refspec.
+          # Commit only when the badge actually changed; a genuine commit
+          # failure must fail the step, not hide behind "unchanged".
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "badge unchanged"
+            exit 0
+          fi
+          git commit -m "release badge: $TAG [skip ci]"
+          git push origin "HEAD:$BASE"
