@@ -34,7 +34,7 @@ type readArgs struct {
 
 func (t readTool) Def() (string, json.RawMessage) {
 	return "read", json.RawMessage(`{
-  "description": "Read a text file relative to the worktree root. Whole file by default, up to ` + strconv.Itoa(readLineMax) + ` lines / ` + strconv.Itoa(readByteMax/1024) + ` KiB per call; the result always states where to continue. Secret and lock files, binaries, and non-regular files are refused.",
+  "description": "Read a text file relative to the worktree root (skill files may use their absolute path). Whole file by default, up to ` + strconv.Itoa(readLineMax) + ` lines / ` + strconv.Itoa(readByteMax/1024) + ` KiB per call; the result always states where to continue. Secret and lock files, binaries, and non-regular files are refused.",
   "type": "object",
   "properties": {
     "path": {"type": "string", "description": "File to read, relative to the worktree root."},
@@ -50,7 +50,7 @@ func (t readTool) Call(ctx context.Context, args json.RawMessage) string {
 	if !ok || a.Path == "" {
 		return `error: arguments must be a JSON object like {"path": "main.go", "offset": 1, "limit": 500}`
 	}
-	path, err := t.res.Resolve(a.Path)
+	path, err := t.res.ResolveRead(a.Path)
 	if err != nil {
 		return toolText(err)
 	}

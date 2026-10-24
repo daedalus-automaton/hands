@@ -205,3 +205,17 @@ func TestLoadMissingFile(t *testing.T) {
 		t.Errorf("missing-file error %v must match fs.ErrNotExist", err)
 	}
 }
+
+// DefaultPath is the config file's fixed home (§4) — under the operator's
+// .config, beside the store and the context directories.
+func TestDefaultPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path, err := config.DefaultPath()
+	if err != nil {
+		t.Fatalf("default path: %v", err)
+	}
+	if want := filepath.Join(home, ".config", "hands", "config.yaml"); path != want {
+		t.Errorf("default path = %q, want %q", path, want)
+	}
+}

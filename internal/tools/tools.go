@@ -37,10 +37,15 @@ type Set struct {
 // New builds the standard tool set for a worktree. Worktree resolution
 // happened caller-side (§2.3) — in the CLI flag parsing or the caller,
 // never inside the loop — so worktree here is the jail root verbatim.
-func New(worktree string, delivery protocol.DeliverySpec) (*Set, error) {
+// readRoots are extra read-only roots (the skills directories, §2.9);
+// only the read path may enter them.
+func New(worktree string, delivery protocol.DeliverySpec, readRoots ...string) (*Set, error) {
 	res, err := NewResolver(worktree)
 	if err != nil {
 		return nil, err
+	}
+	for _, dir := range readRoots {
+		res.AddReadRoot(dir)
 	}
 	nb := newNotebook()
 	del := newDelivery(delivery)

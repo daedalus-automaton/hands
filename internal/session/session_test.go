@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/daedalus-automaton/hands/internal/session"
 	"github.com/daedalus-automaton/hands/protocol"
@@ -525,5 +526,58 @@ func TestConcurrentAppendsStayGapless(t *testing.T) {
 	}
 	if len(got) != workers*per {
 		t.Errorf("replay holds %d messages after concurrent appends, want %d", len(got), workers*per)
+	}
+}
+
+// List is `hands sessions`'s lens over the store (§2.2): every session
+// newest first, with its message count and opaque meta.
+func TestListNewestFirstWithCounts(t *testing.T) {
+	s, _ := openStore(t)
+	ctx := context.Background()
+
+	old := mustSession(t, s, json.RawMessage(`{"label":"earlier"}`))
+	for i := 0; i < 2; i++ {
+		if _, err := s.Append(ctx, old, protocol.Message{Kind: protocol.MessageUser, Text: fmt.Sprintf("m%d", i)}); err != nil {
+			t.Fatalf("seed append: %v", err)
+		}
+	}
+	time.Sleep(5 * time.Millisecond) // separate the sessions' creation times
+	newest := mustSession(t, s, nil)
+
+	rows, err := s.List(ctx)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("list returned %d rows, want 2", len(rows))
+	}
+	if rows[0].UUID != newest || rows[1].UUID != old {
+		t.Errorf("rows [%s %s], want newest first", rows[0].UUID, rows[1].UUID)
+	}
+	if rows[0].Messages != 0 {
+		t.Errorf("newest session carries %d messages, want 0", rows[0].Messages)
+	}
+	if rows[1].Messages != 2 {
+		t.Errorf("older session carries %d messages, want 2", rows[1].Messages)
+	}
+	var meta struct {
+		Label string `json:"label"`
+	}
+	if err := json.Unmarshal(rows[1].Meta, &meta); err != nil || meta.Label != "earlier" {
+		t.Errorf("meta %s did not round-trip (err %v)", rows[1].Meta, err)
+	}
+	if rows[1].Created.IsZero() {
+		t.Error("created timestamp missing")
+	}
+}
+
+func TestListEmptyStore(t *testing.T) {
+	s, _ := openStore(t)
+	rows, err := s.List(context.Background())
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Errorf("empty store listed %d rows", len(rows))
 	}
 }

@@ -1,0 +1,141 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+
+	"github.com/daedalus-automaton/hands/internal/config"
+	hctx "github.com/daedalus-automaton/hands/internal/context"
+	"github.com/daedalus-automaton/hands/internal/loop"
+	"github.com/daedalus-automaton/hands/internal/provider"
+	"github.com/daedalus-automaton/hands/internal/session"
+	"github.com/daedalus-automaton/hands/internal/tools"
+	"github.com/daedalus-automaton/hands/protocol"
+)
+
+// cmdRound runs one round (verb `round`, or `resume <uuid>` when session
+// is set): worktree from the process cwd (§2.3), prompt from -f or the
+// remaining words, config from the fixed path, events through the viewer
+// (D9). The loop is the same one module consumers call in-process.
+func cmdRound(args []string, resume string) error {
+	prompt, format, err := parseRound(args)
+	if err != nil {
+		return err
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	p, err := provider.New(cfg.Provider, nil)
+	if err != nil {
+		return err
+	}
+	worktree, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	path, err := session.DefaultPath()
+	if err != nil {
+		return err
+	}
+	store, err := session.Open(path)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	set, err := tools.New(worktree, cliDelivery(), hctx.SkillsDirs(worktree)...)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	req := protocol.Request{
+		RoundID:  session.NewUUID(),
+		Session:  resume,
+		Worktree: worktree,
+		Prompt:   prompt,
+		Delivery: cliDelivery(),
+	}
+	view := newViewer(format == jsonFormat)
+	term, err := loop.Run(ctx, p, store, set, req, loop.Knobs{
+		WarnFrac:        cfg.Run.WarnFrac,
+		DefaultUSDCents: cfg.Run.BudgetUSDCents,
+		Imports:         cfg.Context.Import,
+	}, view.event)
+	if err != nil {
+		return err
+	}
+	return view.finish(term)
+}
+
+// parseRound parses round's flags and resolves the prompt: -f's file
+// content or the remaining words, and a validated --format.
+func parseRound(args []string) (prompt, format string, err error) {
+	fs := flag.NewFlagSet("round", flag.ContinueOnError)
+	promptFile := fs.String("f", "", "read the task prompt from this file")
+	formatPtr := fs.String("format", "text", "output format: text or json")
+	if err := fs.Parse(args); err != nil {
+		return "", "", err
+	}
+	if prompt, err = readPrompt(*promptFile, fs.Args()); err != nil {
+		return "", "", err
+	}
+	switch *formatPtr {
+	case "text", jsonFormat:
+	default:
+		return "", "", fmt.Errorf("--format must be text or json, got %q", *formatPtr)
+	}
+	return prompt, *formatPtr, nil
+}
+
+// cliDelivery is the CLI face's delivery shape: a round must deliver
+// something, and hands owns no verdicts — embedders bring their own spec
+// (§2.6, R4).
+func cliDelivery() protocol.DeliverySpec {
+	return protocol.DeliverySpec{
+		Name: "deliver",
+		Schema: json.RawMessage(`{
+  "type": "object",
+  "required": ["summary"],
+  "properties": {
+    "summary": {"type": "string", "description": "What this round did and found, for the caller."},
+    "files_changed": {"type": "array", "items": {"type": "string"}, "description": "Worktree-relative paths this round created or edited."}
+  }
+}`),
+	}
+}
+
+// readPrompt takes the prompt from the -f file, else the remaining words.
+func readPrompt(file string, words []string) (string, error) {
+	if file != "" {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			return "", err
+		}
+		return string(raw), nil
+	}
+	prompt := strings.TrimSpace(strings.Join(words, " "))
+	if prompt == "" {
+		return "", fmt.Errorf("a prompt is required: -f prompt.md or the words after the flags")
+	}
+	return prompt, nil
+}
+
+// loadConfig reads the fixed config path with a pointer at config init.
+func loadConfig() (config.Config, error) {
+	path, err := config.DefaultPath()
+	if err != nil {
+		return config.Config{}, err
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return config.Config{}, fmt.Errorf("%w (run `hands config init`, then fill in the provider)", err)
+	}
+	return cfg, nil
+}

@@ -156,3 +156,94 @@ func TestResolverResolveCreate(t *testing.T) {
 		}
 	})
 }
+
+// Extra read roots (§2.9): the skills directories join the read path and
+// only the read path — an absolute path is accepted under them and
+// refused everywhere else, and no write path ever sees them.
+func TestResolveReadExtraRoots(t *testing.T) {
+	res, root := newResolver(t)
+	skills := t.TempDir()
+	skillPath := filepath.Join(skills, "alpha.md")
+	mustWrite(t, skills, "alpha.md", "skill body")
+	outside := t.TempDir()
+	outsidePath := filepath.Join(outside, "secret.md")
+	mustWrite(t, outside, "secret.md", "outside")
+
+	// Before a root is granted, an absolute path refuses as absolute.
+	if _, err := res.ResolveRead(skillPath); err == nil {
+		t.Fatal("absolute path accepted before any read root was granted")
+	}
+
+	res.AddReadRoot(skills)
+	res.AddReadRoot(filepath.Join(skills, "missing")) // a dir that does not exist grants nothing
+
+	got, err := res.ResolveRead(skillPath)
+	if err != nil {
+		t.Fatalf("ResolveRead(skills/alpha.md): %v", err)
+	}
+	if got != skillPath {
+		t.Errorf("ResolveRead = %q, want the skill file itself", got)
+	}
+
+	// The exception stays narrow: absolute paths elsewhere still refuse.
+	_, err = res.ResolveRead(outsidePath)
+	ref, ok := err.(*tools.Refusal)
+	if !ok || ref.Kind != tools.RefuseAbsolute {
+		t.Fatalf("ResolveRead outside every root: got %v, want a %q refusal", err, tools.RefuseAbsolute)
+	}
+
+	// A symlink inside the read root cannot widen it: whatever it resolves
+	// to, an absolute path outside every granted root refuses as absolute
+	// (the read-root contract keeps one refusal kind for that case).
+	if err := os.Symlink(outsidePath, filepath.Join(skills, "escape.md")); err != nil {
+		t.Fatal(err)
+	}
+	_, err = res.ResolveRead(filepath.Join(skills, "escape.md"))
+	ref, ok = err.(*tools.Refusal)
+	if !ok || ref.Kind != tools.RefuseAbsolute {
+		t.Fatalf("ResolveRead through an escaping symlink: got %v, want a %q refusal", err, tools.RefuseAbsolute)
+	}
+
+	// Worktree-relative reads are unchanged by the extra roots.
+	mustWrite(t, root, "local.txt", "hi")
+	if _, err := res.ResolveRead("local.txt"); err != nil {
+		t.Errorf("ResolveRead(local.txt): %v", err)
+	}
+
+	// Write paths never see the roots: resolve and create stay jailed to
+	// the worktree.
+	if _, err := res.Resolve(skillPath); err == nil {
+		t.Error("Resolve accepted an absolute path; only the read path gained the exception")
+	}
+	if _, err := res.ResolveCreate(filepath.Join(skills, "new.md")); err == nil {
+		t.Error("ResolveCreate accepted an absolute path under a read root")
+	}
+}
+
+// The read tool fetches skills by their absolute path; the write tool
+// cannot — the wiring, not just the resolver, keeps the roots read-only.
+func TestToolsHonourReadRoots(t *testing.T) {
+	root := t.TempDir()
+	skills := t.TempDir()
+	skillPath := filepath.Join(skills, "alpha.md")
+	mustWrite(t, skills, "alpha.md", "skill body text")
+
+	set, err := tools.New(root, deliverySpecForSet, skills)
+	if err != nil {
+		t.Fatalf("tool set: %v", err)
+	}
+	read := toolByName(t, set, "read")
+	got := call(t, read, `{"path": "`+skillPath+`"}`)
+	if !strings.Contains(got, "skill body text") {
+		t.Errorf("read of a skill file returned %q, want its body", got)
+	}
+
+	write := toolByName(t, set, "write")
+	out := call(t, write, `{"path": "`+skillPath+`", "content": "clobbered"}`)
+	if !strings.HasPrefix(out, "refused (absolute-path):") {
+		t.Errorf("write into a read root returned %q, want an absolute-path refusal", out)
+	}
+	if body, err := os.ReadFile(skillPath); err != nil || string(body) != "skill body text" {
+		t.Errorf("skill file changed: %q (err %v)", body, err)
+	}
+}

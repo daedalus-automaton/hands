@@ -102,6 +102,8 @@ func (s *sseState) dispatch(handle func(event, data string) error) error {
 // streamErr types a scanner failure: handler-typed errors pass through, an
 // oversized line is terminal, and any other read failure is retriable — a
 // mid-stream drop must not kill a round the loop can still retry (§3.4).
+// The cause rides the wrap, so a closing window's expiry stays classifiable
+// by the loop instead of dissolving into the message text.
 func streamErr(err error) error {
 	var we *WireError
 	if errors.As(err, &we) {
@@ -110,7 +112,9 @@ func streamErr(err error) error {
 	if errors.Is(err, bufio.ErrTooLong) {
 		return wireErr(protocol.ErrTerminal, 0, "sse_line", "stream line exceeds the scanner ceiling")
 	}
-	return wireErr(protocol.ErrRetriable, 0, "stream", err.Error())
+	we = wireErr(protocol.ErrRetriable, 0, "stream", err.Error())
+	we.Err = err
+	return we
 }
 
 // tolerantArgs applies the §2.1 parsing tolerance to accumulated tool-call

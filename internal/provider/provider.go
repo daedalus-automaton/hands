@@ -53,11 +53,42 @@ type WireEvent struct {
 }
 
 // Provider is one wire face (§3.2). force names the tool that tool_choice
-// pins to ("" = the model chooses). The returned error covers request
-// setup and pre-stream failures after retries; once the channel exists,
-// failures arrive as WireError events and the channel always closes.
+// pins to ("" = the model chooses). opts carries the loop's per-request
+// overrides — the window preflight's output clamp (§2.4) rides there, not
+// in config. The returned error covers request setup and pre-stream
+// failures after retries; once the channel exists, failures arrive as
+// WireError events and the channel always closes.
 type Provider interface {
-	Stream(ctx context.Context, conv []protocol.Message, tools []Tool, force string) (<-chan WireEvent, error)
+	Stream(ctx context.Context, conv []protocol.Message, tools []Tool, force string, opts ...CallOption) (<-chan WireEvent, error)
+	// Window returns the provider's context-window size and configured
+	// output ceiling — the loop's preflight inputs (§2.4). The window
+	// defaults when config leaves it unset, because preflight without a
+	// window would silently refuse nothing.
+	Window() (contextTokens, maxOutput int64)
+}
+
+// callOpts is the per-request override set applied by CallOptions.
+type callOpts struct {
+	maxOutput int64 // 0 = the configured default
+}
+
+// CallOption overrides one request without touching the provider's config.
+type CallOption func(*callOpts)
+
+// WithMaxOutput clamps this request's output ceiling — the loop's window
+// preflight (§2.4) uses it so an outgoing prompt always leaves room for
+// the reply.
+func WithMaxOutput(n int64) CallOption {
+	return func(o *callOpts) { o.maxOutput = n }
+}
+
+// applyOpts folds options over the defaults.
+func applyOpts(opts []CallOption) callOpts {
+	var o callOpts
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return o
 }
 
 // The bounded retry posture (§2.1): few attempts, exponential backoff, and
@@ -103,11 +134,30 @@ func New(cfg config.Provider, prices Prices) (Provider, error) {
 }
 
 // endpoint joins a base URL (defaulting when unset) with the wire's path.
+// A base that already spells the wire's tail is used verbatim:
+// OpenAI-compatible providers in the wild do not share one version prefix
+// (…/v1, …/v4, …/openai/v1), so a base naming the full endpoint means
+// exactly that, not a prefix to append to.
 func endpoint(base, fallback, path string) string {
 	if base == "" {
 		base = fallback
 	}
-	return strings.TrimSuffix(base, "/") + path
+	base = strings.TrimSuffix(base, "/")
+	if tail := wireTail(path); tail != "" && strings.HasSuffix(base, tail) {
+		return base
+	}
+	return base + path
+}
+
+// wireTail is the wire path without its leading version segment — the
+// part a fully-spelled endpoint URL ends with ("/chat/completions",
+// "/messages").
+func wireTail(path string) string {
+	rest := path[1:]
+	if i := strings.Index(rest, "/"); i >= 0 {
+		return rest[i:]
+	}
+	return ""
 }
 
 // requestTimeout defaults the per-request ceiling: zero config must still
@@ -119,12 +169,27 @@ func requestTimeout(ms int64) time.Duration {
 	return time.Duration(ms) * time.Millisecond
 }
 
+// defaultWindowTokens is the preflight window when config leaves
+// context_tokens unset: refuse-nothing preflight would be worse than a
+// declared default (§2.4).
+const defaultWindowTokens = 200_000
+
 // maxOutput defaults the output ceiling both wires require.
 func (w *wire) maxOutput() int64 {
 	if w.cfg.MaxOutputTokens <= 0 {
 		return 16384
 	}
 	return w.cfg.MaxOutputTokens
+}
+
+// Window implements Provider: the sizing knobs the loop's preflight reads
+// (§2.4), each defaulted when config left it at zero.
+func (w *wire) Window() (int64, int64) {
+	ct := w.cfg.ContextTokens
+	if ct <= 0 {
+		ct = defaultWindowTokens
+	}
+	return ct, w.maxOutput()
 }
 
 // do issues the request with bounded exponential backoff (§2.1):

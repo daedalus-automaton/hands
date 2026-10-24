@@ -175,3 +175,21 @@ func lastLine(s string) string {
 	s = strings.TrimSuffix(s, "\n")
 	return tail(s)
 }
+
+// Len is the pad's entry count for the note event (§2.7) — counted from
+// the entries, not the rendered text.
+func TestNotebookLenCountsEntries(t *testing.T) {
+	note, nb := noteToolOf(t)
+	if nb.Len() != 0 {
+		t.Fatalf("fresh pad Len = %d, want 0", nb.Len())
+	}
+	call(t, note, `{"text": "first"}`)
+	call(t, note, `{"text": "second"}`)
+	if nb.Len() != 2 {
+		t.Errorf("Len = %d after two notes, want 2", nb.Len())
+	}
+	version, _ := nb.Snapshot()
+	if version != 2 {
+		t.Errorf("version = %d, want 2", version)
+	}
+}

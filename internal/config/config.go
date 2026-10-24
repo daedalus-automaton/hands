@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 
 	"gopkg.in/yaml.v3"
 )
@@ -57,6 +58,15 @@ type Context struct {
 type Run struct {
 	BudgetUSDCents int64   `yaml:"budget_usd_cents"`
 	WarnFrac       float64 `yaml:"warn_frac"` // budget warning threshold into the loop; 0 = DefaultWarnFrac
+}
+
+// DefaultPath is the config file's fixed home (§4).
+func DefaultPath() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".config", "hands", "config.yaml"), nil
 }
 
 // Load reads and validates the YAML file at path. Loading is strict:

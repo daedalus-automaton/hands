@@ -20,12 +20,13 @@ type openaiWire struct {
 	url string
 }
 
-// Stream sends conv and streams the reply as WireEvents (§3.2).
-func (o *openaiWire) Stream(ctx context.Context, conv []protocol.Message, tools []Tool, force string) (<-chan WireEvent, error) {
+// Stream sends conv and streams the reply as WireEvents (§3.2). opts may
+// clamp the request's output ceiling (the loop's preflight, §2.4).
+func (o *openaiWire) Stream(ctx context.Context, conv []protocol.Message, tools []Tool, force string, opts ...CallOption) (<-chan WireEvent, error) {
 	if err := checkStream(conv, tools, force); err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(o.buildRequest(conv, tools, force))
+	body, err := json.Marshal(o.buildRequest(conv, tools, force, applyOpts(opts).maxOutput))
 	if err != nil {
 		return nil, wireErr(protocol.ErrTerminal, 0, "encode", err.Error())
 	}
@@ -57,13 +58,18 @@ func (o *openaiWire) Stream(ctx context.Context, conv []protocol.Message, tools 
 }
 
 // buildRequest assembles the chat payload: the §4 knobs mapped per wire,
-// the tools, and the forced tool_choice when one is named.
-func (o *openaiWire) buildRequest(conv []protocol.Message, tools []Tool, force string) *openaiRequest {
+// the tools, and the forced tool_choice when one is named. maxOut
+// overrides the configured output ceiling when positive (§2.4).
+func (o *openaiWire) buildRequest(conv []protocol.Message, tools []Tool, force string, maxOut int64) *openaiRequest {
+	out := o.maxOutput()
+	if maxOut > 0 {
+		out = maxOut
+	}
 	req := &openaiRequest{
 		Model:               o.cfg.Model,
 		Messages:            openaiMessages(conv),
 		Stream:              true,
-		MaxCompletionTokens: o.maxOutput(),
+		MaxCompletionTokens: out,
 		// ponytail: stream_options is how this wire carries streaming
 		// usage; a deviant strict proxy that rejects it turns the round
 		// terminal rather than token-blind.

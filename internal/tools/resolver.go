@@ -78,7 +78,8 @@ func isSecret(rel string) bool {
 // construction — resolved by the caller or the CLI face from the process
 // working directory (§2.3), never inside the loop.
 type Resolver struct {
-	root string // absolute, symlink-resolved
+	root  string   // absolute, symlink-resolved
+	reads []string // extra symlink-resolved roots the read path may enter (skills, §2.9)
 }
 
 // NewResolver validates the worktree root — it must exist and be a dir, the
@@ -105,6 +106,22 @@ func NewResolver(worktree string) (*Resolver, error) {
 
 // Root is the jail root: the absolute, symlink-resolved worktree path.
 func (r *Resolver) Root() string { return r.root }
+
+// AddReadRoot grants one extra directory to the read path only (§2.9):
+// skill files live outside the worktree, and read is the tool that fetches
+// them. Write paths never see these roots. A dir that does not exist is
+// skipped — an absent skills directory grants nothing, which is not an
+// error.
+func (r *Resolver) AddReadRoot(dir string) {
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return
+	}
+	if info, err := os.Stat(resolved); err != nil || !info.IsDir() {
+		return
+	}
+	r.reads = append(r.reads, resolved)
+}
 
 // rel renders a jailed absolute path relative to the root, slash-separated,
 // for display and for walks.
@@ -140,6 +157,28 @@ func (r *Resolver) Resolve(p string) (string, error) {
 		return "", err
 	}
 	return r.resolved(resolved)
+}
+
+// ResolveRead is the read path's jail (§2.9): worktree-relative paths go
+// through Resolve; an absolute path is accepted only when it resolves
+// under one of the extra read roots — the skills directories. Everything
+// else refuses as absolute, so the exception cannot widen into a general
+// escape hatch.
+func (r *Resolver) ResolveRead(p string) (string, error) {
+	if !filepath.IsAbs(p) {
+		return r.Resolve(p)
+	}
+	resolved, err := filepath.EvalSymlinks(p)
+	if err != nil {
+		return "", err
+	}
+	for _, root := range r.reads {
+		if path, err := jailed(root, resolved); err == nil {
+			return path, nil
+		}
+	}
+	return "", refuse(RefuseAbsolute, p,
+		"path %q is absolute — use a worktree-relative path (only files under the hands skills directories may be named absolutely)", p)
 }
 
 // ResolveCreate jails the path of a file a tool may create: the deepest
@@ -189,11 +228,17 @@ func (r *Resolver) lexical(p string) (string, error) {
 	return clean, nil
 }
 
-// resolved re-derives the jail conditions after symlink resolution: the
-// path must sit under the root and enter no ignored or secret name now that
-// symlinks (which may point anywhere) are out of the way.
+// resolved re-derives the jail conditions after symlink resolution
+// against the worktree root.
 func (r *Resolver) resolved(path string) (string, error) {
-	rel, err := filepath.Rel(r.root, path)
+	return jailed(r.root, path)
+}
+
+// jailed re-derives the jail conditions after symlink resolution: the
+// path must sit under root and enter no ignored or secret name now that
+// symlinks (which may point anywhere) are out of the way.
+func jailed(root, path string) (string, error) {
+	rel, err := filepath.Rel(root, path)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", refuse(RefuseEscape, path, "%s resolves outside the worktree — tools stay inside it", path)
 	}

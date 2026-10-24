@@ -1,0 +1,248 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/daedalus-automaton/hands/internal/session"
+)
+
+// capture runs fn with the process's stdout and stderr redirected, so the
+// CLI's output faces can be asserted. The loop runs inside fn, so the
+// pipes are drained after it returns.
+func capture(t *testing.T, fn func() error) (string, string, error) {
+	t.Helper()
+	outR, outW, _ := os.Pipe()
+	errR, errW, _ := os.Pipe()
+	oldOut, oldErr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = outW, errW
+	err := fn()
+	os.Stdout, os.Stderr = oldOut, oldErr
+	outW.Close()
+	errW.Close()
+	out, _ := io.ReadAll(outR)
+	errText, _ := io.ReadAll(errR)
+	return string(out), string(errText), err
+}
+
+// sseDeliverReply is the smallest Anthropic stream that closes a round:
+// one usage-carrying reply whose only act is a valid delivery call.
+func sseDeliverReply(payload string) string {
+	ev := func(name, data string) string { return "event: " + name + "\ndata: " + data + "\n\n" }
+	return ev("message_start", `{"message":{"usage":{"input_tokens":12,"output_tokens":1}}}`) +
+		ev("content_block_start", `{"index":0,"content_block":{"type":"tool_use","id":"t1","name":"deliver"}}`) +
+		ev("content_block_delta", `{"index":0,"delta":{"type":"input_json_delta","partial_json":`+jsonString(payload)+`}}`) +
+		ev("content_block_stop", `{"index":0}`) +
+		ev("message_delta", `{"usage":{"output_tokens":5}}`) +
+		ev("message_stop", `{}`)
+}
+
+func jsonString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
+
+// e2eHome points HOME at a fresh dir so config and the session store live
+// inside the test; it returns that dir.
+func e2eHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	return home
+}
+
+func writeE2EConfig(t *testing.T, url string) {
+	t.Helper()
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, ".config", "hands")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := "provider:\n  type: anthropic\n  url: " + url + "\n  key: k-test\n  model: m-test\n"
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func storedSessions(t *testing.T) []session.SessionRow {
+	t.Helper()
+	home, _ := os.UserHomeDir()
+	store, err := session.Open(filepath.Join(home, ".config", "hands", "hands.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	rows, err := store.List(t.Context())
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	return rows
+}
+
+// The CLI end-to-end: round and resume drive the same loop over the real
+// wire face (against a local SSE server), the store keeps the rows, and
+// export and sessions read them back (§5.2, D9).
+func TestCLIEndToEnd(t *testing.T) {
+	e2eHome(t)
+
+	var hits atomic.Int32
+	var mu sync.Mutex
+	var secondBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		if hits.Add(1) == 2 {
+			secondBody = string(b)
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sseDeliverReply(`{"summary": "done"}`))
+	}))
+	defer srv.Close()
+	writeE2EConfig(t, srv.URL)
+
+	// round: text mode puts readable progress on stderr and the payload
+	// alone on stdout.
+	stdout, stderr, err := capture(t, func() error { return run([]string{"round", "build", "the", "thing"}) })
+	if err != nil {
+		t.Fatalf("hands round: %v\nstderr: %s", err, stderr)
+	}
+	var payload struct {
+		Summary string `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+		t.Fatalf("stdout %q is not the delivery payload: %v", stdout, err)
+	}
+	if payload.Summary != "done" {
+		t.Errorf("payload summary %q, want done", payload.Summary)
+	}
+	for _, want := range []string{"session ", "▸ deliver", "· tokens in 12"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("stderr %q lacks %q", stderr, want)
+		}
+	}
+
+	// The store holds the round; its token is the resume handle.
+	rows := storedSessions(t)
+	if len(rows) != 1 {
+		t.Fatalf("%d sessions stored, want 1", len(rows))
+	}
+	id := rows[0].UUID
+
+	// resume: a new round replays the stored conversation under a fresh
+	// system prompt and appends the new turn.
+	stdout, stderr, err = capture(t, func() error { return run([]string{"resume", id, "continue"}) })
+	if err != nil {
+		t.Fatalf("hands resume: %v\nstderr: %s", err, stderr)
+	}
+	if !strings.Contains(stdout, `"summary"`) {
+		t.Errorf("resume stdout %q lost the payload", stdout)
+	}
+	mu.Lock()
+	if !strings.Contains(secondBody, "continue") || !strings.Contains(secondBody, "build the thing") {
+		t.Errorf("resume request %q lacks the replayed history and the new prompt", secondBody)
+	}
+	mu.Unlock()
+
+	// export: the JSONL lens over the store rows.
+	stdout, _, err = capture(t, func() error { return run([]string{"export", id}) })
+	if err != nil {
+		t.Fatalf("hands export: %v", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
+	if len(lines) < 6 {
+		t.Fatalf("export wrote %d lines, want the session's rows", len(lines))
+	}
+	for i, line := range lines {
+		var row struct {
+			Seq  int64  `json:"seq"`
+			Kind string `json:"kind"`
+		}
+		if err := json.Unmarshal([]byte(line), &row); err != nil {
+			t.Fatalf("export line %d is not JSONL: %v", i, err)
+		}
+		if row.Seq != int64(i) {
+			t.Errorf("export line %d has seq %d", i, row.Seq)
+		}
+	}
+
+	// sessions: one line per session, newest first.
+	stdout, _, err = capture(t, func() error { return run([]string{"sessions"}) })
+	if err != nil {
+		t.Fatalf("hands sessions: %v", err)
+	}
+	if !strings.Contains(stdout, id) || !strings.Contains(stdout, "msgs") {
+		t.Errorf("sessions output %q lacks the token and count", stdout)
+	}
+}
+
+// A resume of a token the store never saw fails before anything is sent.
+func TestCLIResumeUnknownSessionFails(t *testing.T) {
+	e2eHome(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unknown session reached the wire")
+	}))
+	defer srv.Close()
+	writeE2EConfig(t, srv.URL)
+
+	_, _, err := capture(t, func() error { return run([]string{"resume", "no-such-token", "hi"}) })
+	if err == nil || !errors.Is(err, session.ErrNoSession) {
+		t.Fatalf("resume of an unknown token: err %v, want session.ErrNoSession", err)
+	}
+}
+
+// config init writes the documented default and never overwrites it.
+func TestCLIConfigInit(t *testing.T) {
+	home := e2eHome(t)
+
+	stdout, _, err := capture(t, func() error { return run([]string{"config", "init"}) })
+	if err != nil {
+		t.Fatalf("config init: %v", err)
+	}
+	if !strings.Contains(stdout, "config.yaml") {
+		t.Errorf("init output %q does not name the file", stdout)
+	}
+	path := filepath.Join(home, ".config", "hands", "config.yaml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("config file: %v", err)
+	}
+	if !strings.Contains(string(raw), "provider:") || !strings.Contains(string(raw), "type: anthropic") {
+		t.Errorf("written config %q lacks the provider block", raw)
+	}
+
+	_, _, err = capture(t, func() error { return run([]string{"config", "init"}) })
+	if err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("second init: err %v, want the overwrite refusal", err)
+	}
+}
+
+// sessions on an empty store says so instead of printing nothing.
+func TestCLISessionsEmptyStore(t *testing.T) {
+	e2eHome(t)
+	stdout, _, err := capture(t, func() error { return run([]string{"sessions"}) })
+	if err != nil {
+		t.Fatalf("sessions: %v", err)
+	}
+	if !strings.Contains(stdout, "no sessions yet") {
+		t.Errorf("empty-store output %q", stdout)
+	}
+}
+
+// export of an unknown token fails with the store's declared error.
+func TestCLIExportUnknownSessionFails(t *testing.T) {
+	e2eHome(t)
+	_, _, err := capture(t, func() error { return run([]string{"export", "no-such-token"}) })
+	if err == nil || !errors.Is(err, session.ErrNoSession) {
+		t.Fatalf("export of an unknown token: err %v, want session.ErrNoSession", err)
+	}
+}

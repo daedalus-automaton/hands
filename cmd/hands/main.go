@@ -1,0 +1,76 @@
+// Command hands is the standalone CLI face (§3.1 step 9, D9): the same
+// loop module consumers call in-process, behind a thin serializer — a
+// testing surface, a probe, and a door for non-Go consumers. Readable
+// text by default; --format json speaks the exact protocol event stream.
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+)
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "hands: "+err.Error())
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		usage(os.Stderr)
+		return fmt.Errorf("a verb is required")
+	}
+	switch args[0] {
+	case "round":
+		return cmdRound(args[1:], "")
+	case "resume":
+		if len(args) < 2 {
+			return fmt.Errorf("usage: hands resume <uuid> [-f prompt.md] [--format json] [prompt words...]")
+		}
+		return cmdRound(args[2:], args[1])
+	case "export":
+		return cmdExport(args[1:])
+	case "sessions":
+		return cmdSessions(args[1:])
+	case "config":
+		return runConfig(args)
+	case "help", "-h", "--help":
+		usage(os.Stdout)
+		return nil
+	default:
+		usage(os.Stderr)
+		return fmt.Errorf("unknown verb %q", args[0])
+	}
+}
+
+// runConfig dispatches the config verb's subcommand.
+func runConfig(args []string) error {
+	if len(args) >= 2 && args[1] == "init" {
+		return cmdConfigInit(args[2:])
+	}
+	usage(os.Stderr)
+	return fmt.Errorf("config: only init is a verb")
+}
+
+func usage(w io.Writer) {
+	fmt.Fprint(w, `hands — an agentic harness
+
+  hands round [-f prompt.md] [--format text|json] [prompt words...]
+      Run one round; the process's working directory is the worktree.
+      The prompt comes from -f or the remaining words.
+  hands resume <uuid> [-f prompt.md] [--format text|json] [prompt words...]
+      Continue a stored session with a new prompt.
+  hands export <uuid>
+      Print the session's store rows as JSONL.
+  hands sessions
+      List stored sessions, newest first.
+  hands config init
+      Write the default ~/.config/hands/config.yaml (never overwrites).
+
+Configuration: ~/.config/hands/config.yaml; sessions live in
+~/.config/hands/hands.db. Context and skills: ~/.config/hands/{context,
+skills} and <worktree>/.hands/.
+`)
+}

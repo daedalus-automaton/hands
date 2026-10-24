@@ -19,12 +19,13 @@ type anthropicWire struct {
 	url string
 }
 
-// Stream sends conv and streams the reply as WireEvents (§3.2).
-func (a *anthropicWire) Stream(ctx context.Context, conv []protocol.Message, tools []Tool, force string) (<-chan WireEvent, error) {
+// Stream sends conv and streams the reply as WireEvents (§3.2). opts may
+// clamp the request's output ceiling (the loop's preflight, §2.4).
+func (a *anthropicWire) Stream(ctx context.Context, conv []protocol.Message, tools []Tool, force string, opts ...CallOption) (<-chan WireEvent, error) {
 	if err := checkStream(conv, tools, force); err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(a.buildRequest(conv, tools, force))
+	body, err := json.Marshal(a.buildRequest(conv, tools, force, applyOpts(opts).maxOutput))
 	if err != nil {
 		return nil, wireErr(protocol.ErrTerminal, 0, "encode", err.Error())
 	}
@@ -57,12 +58,16 @@ func (a *anthropicWire) Stream(ctx context.Context, conv []protocol.Message, too
 }
 
 // buildRequest assembles the Messages payload: the §4 knobs mapped per
-// wire, the tools, and the forced tool_choice when one is named.
-func (a *anthropicWire) buildRequest(conv []protocol.Message, tools []Tool, force string) *anthropicRequest {
+// wire, the tools, and the forced tool_choice when one is named. maxOut
+// overrides the configured output ceiling when positive (§2.4).
+func (a *anthropicWire) buildRequest(conv []protocol.Message, tools []Tool, force string, maxOut int64) *anthropicRequest {
 	req := &anthropicRequest{
 		Model:     a.cfg.Model,
 		MaxTokens: a.maxOutput(),
 		Stream:    true,
+	}
+	if maxOut > 0 {
+		req.MaxTokens = maxOut
 	}
 	// ponytail: thinking "on" maps to adaptive — the only on-mode current
 	// Anthropic models accept (budget_tokens 400s on 4.6+). "off" and ""

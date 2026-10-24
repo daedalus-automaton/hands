@@ -44,6 +44,11 @@ func (n *Notebook) Snapshot() (version int, text string) {
 	return n.version, b.String()
 }
 
+// Len is the pad's entry count — the event stream's fact, taken from the
+// entries themselves rather than recounted from the rendered text (a note
+// may contain blank lines).
+func (n *Notebook) Len() int { return len(n.entries) }
+
 // noteTool appends one entry and bumps the version.
 type noteTool struct{ nb *Notebook }
 

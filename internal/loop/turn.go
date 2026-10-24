@@ -1,0 +1,172 @@
+package loop
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/daedalus-automaton/hands/internal/provider"
+	"github.com/daedalus-automaton/hands/protocol"
+)
+
+// errStuck and errKilled mark the two loop-owned deaths inside stream
+// consumption; failErr turns them into their declared classes (§2.8).
+var (
+	errStuck  = errors.New("stream went silent")
+	errKilled = errors.New("killed by the caller")
+)
+
+// turn is one provider round-trip and everything that rides it (§2.4–
+// §2.6). Returns nil, nil to keep the loop going; a terminal event
+// otherwise, with the error set exactly when the terminal is Failed.
+func (r *runner) turn() (*protocol.Event, error) {
+	defs := r.defs()
+	if term, err := r.prepare(defs); term != nil || err != nil {
+		return term, err
+	}
+	text, calls, err := r.send(defs)
+	if err != nil {
+		return r.failErr(err)
+	}
+	if err := r.settleAssistant(text, calls); err != nil {
+		return r.fail(protocol.ClassTerminal, storeFail(err), err)
+	}
+	if len(calls) == 0 {
+		return r.noToolTurn()
+	}
+	return r.runCalls(calls)
+}
+
+// prepare projects the conversation for the provider (prune §2.4) and
+// preflights the window, clamping this request's output tokens or
+// refusing an oversized prompt outright (§7).
+func (r *runner) prepare(defs []provider.Tool) (*protocol.Event, error) {
+	prune(r.conv, r.window)
+	clamp, reason := preflight(r.window, r.defOut, int64(estimateTokens(r.conv, defs)))
+	if reason != "" {
+		return r.fail(protocol.ClassContextWindow, reason,
+			fmt.Errorf("%s: %w", reason, protocol.ErrContextWindow))
+	}
+	r.maxOut = clamp
+	return nil, nil
+}
+
+// send consumes one streamed reply with the loop's bounded retries
+// (§3.4): a retriable wire failure before any tool ran retries; the
+// closing phase spends its short window on a single attempt instead.
+func (r *runner) send(defs []provider.Tool) (string, []protocol.ToolCall, error) {
+	attempts := streamAttempts
+	if r.closing != "" {
+		attempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-r.execCtx().Done():
+				return "", nil, fmt.Errorf("%w: %w", errKilled, r.execCtx().Err())
+			case <-time.After(retryPause):
+			}
+		}
+		text, calls, usage, err := r.once(defs)
+		if err == nil {
+			if usage != nil {
+				r.usage(*usage)
+			}
+			return text, calls, nil
+		}
+		lastErr = err
+		if !errors.Is(err, protocol.ErrRetriable) {
+			break
+		}
+	}
+	return "", nil, lastErr
+}
+
+// once runs one request to channel-close: text and calls accumulated,
+// the request's usage when the wire delivered it, and the first failure
+// if any. A watchdog declares stream silence (§2.8); the caller's
+// cancellation is watched in the working phase only — the closing phase
+// detaches (§2.5).
+func (r *runner) once(defs []provider.Tool) (string, []protocol.ToolCall, *provider.Usage, error) {
+	sctx, cancel := context.WithCancel(r.execCtx())
+	defer cancel()
+	ch, err := r.p.Stream(sctx, r.conv, defs, r.force(), provider.WithMaxOutput(r.maxOut))
+	if err != nil {
+		return "", nil, nil, err
+	}
+	var text strings.Builder
+	var calls []protocol.ToolCall
+	var usage *provider.Usage
+	var kill <-chan struct{}
+	if r.closing == "" {
+		kill = r.ctx.Done() // nil in the closing phase: blocks forever, by design
+	}
+	for {
+		select {
+		case <-time.After(streamSilence):
+			cancel()
+			return "", nil, nil, errStuck
+		case <-kill:
+			cancel()
+			return "", nil, nil, fmt.Errorf("%w: %w", errKilled, r.ctx.Err())
+		case ev, ok := <-ch:
+			if !ok {
+				// A cancelled request closes quietly — recognize the kill
+				// here so a partial stream never settles as a turn.
+				if err := r.killedAtClose(kill); err != nil {
+					return "", nil, nil, err
+				}
+				return text.String(), calls, usage, nil
+			}
+			if err := r.absorb(ev, &text, &calls, &usage); err != nil {
+				return "", nil, nil, err
+			}
+		}
+	}
+}
+
+// absorb folds one wire event into the turn's accumulators; a wire
+// failure is the turn's error.
+func (r *runner) absorb(ev provider.WireEvent, text *strings.Builder, calls *[]protocol.ToolCall, usage **provider.Usage) error {
+	switch ev.Kind {
+	case provider.WireText:
+		text.WriteString(ev.Text)
+	case provider.WireThinking:
+		// Thinking deltas are not carried by protocol.Message —
+		// backlog/bugs/thinking-replay-protocol-gap.md — so they
+		// cannot be replayed and are dropped here.
+	case provider.WireToolCall:
+		*calls = append(*calls, ev.Call)
+	case provider.WireUsage:
+		u := ev.Usage
+		*usage = &u
+	case provider.WireFail:
+		return ev.Err
+	}
+	return nil
+}
+
+// killedAtClose tells the caller's kill from a quiet stream end.
+func (r *runner) killedAtClose(kill <-chan struct{}) error {
+	if kill != nil && r.ctx.Err() != nil {
+		return fmt.Errorf("%w: %w", errKilled, r.ctx.Err())
+	}
+	return nil
+}
+
+// settleAssistant persists the assistant turn: text and tool calls are
+// one message (both wires merge them the same way). An empty turn — no
+// text, no calls — records nothing and counts as a no-tool turn.
+func (r *runner) settleAssistant(text string, calls []protocol.ToolCall) error {
+	if text == "" && len(calls) == 0 {
+		return nil
+	}
+	kind := protocol.MessageAssistant
+	if len(calls) > 0 {
+		kind = protocol.MessageToolCall
+	}
+	return r.record(protocol.Message{Kind: kind, Text: text, Calls: calls})
+}

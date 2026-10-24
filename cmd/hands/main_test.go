@@ -1,0 +1,151 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Verb dispatch: unknown and incomplete invocations fail with the usage
+// line; help exits cleanly.
+func TestRunDispatch(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"no verb", nil, "a verb is required"},
+		{"unknown verb", []string{"transmogrify"}, `unknown verb "transmogrify"`},
+		{"config needs a subcommand", []string{"config"}, "only init is a verb"},
+		{"config rejects other subcommands", []string{"config", "set"}, "only init is a verb"},
+		{"resume needs a token", []string{"resume"}, "usage: hands resume"},
+		{"export needs a token", []string{"export"}, "usage: hands export"},
+		{"export takes one token", []string{"export", "a", "b"}, "usage: hands export"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := capture(t, func() error { return run(tt.args) })
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("run(%v): err %v, want it to mention %q", tt.args, err, tt.wantErr)
+			}
+		})
+	}
+
+	for _, help := range [][]string{{"help"}, {"-h"}, {"--help"}} {
+		out, _, err := capture(t, func() error { return run(help) })
+		if err != nil {
+			t.Errorf("run(%v): %v", help, err)
+		}
+		if !strings.Contains(out, "hands round") {
+			t.Errorf("run(%v) usage lacks the verbs: %q", help, out)
+		}
+	}
+}
+
+// The round verb's flags: the prompt comes from -f or the remaining words,
+// and --format is a closed set.
+func TestParseRound(t *testing.T) {
+	promptFile := filepath.Join(t.TempDir(), "prompt.md")
+	if err := os.WriteFile(promptFile, []byte("do the task\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name       string
+		args       []string
+		wantPrompt string
+		wantFormat string
+		wantErr    string
+	}{
+		{"words are the prompt", []string{"fix", "the", "bug"}, "fix the bug", "text", ""},
+		{"file wins", []string{"-f", promptFile, "ignored words"}, "do the task\n", "text", ""},
+		{"json format", []string{"--format", "json", "go"}, "go", "json", ""},
+		{"unknown format", []string{"--format", "yaml", "go"}, "", "", "--format must be text or json"},
+		{"no prompt at all", nil, "", "", "a prompt is required"},
+		{"missing prompt file", []string{"-f", filepath.Join(t.TempDir(), "absent.md")}, "", "", "no such file"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prompt, format, err := parseRound(tt.args)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseRound(%v): err %v, want it to mention %q", tt.args, err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseRound(%v): %v", tt.args, err)
+			}
+			if prompt != tt.wantPrompt {
+				t.Errorf("prompt = %q, want %q", prompt, tt.wantPrompt)
+			}
+			if format != tt.wantFormat {
+				t.Errorf("format = %q, want %q", format, tt.wantFormat)
+			}
+		})
+	}
+}
+
+func TestReadPromptJoinsAndTrimsWords(t *testing.T) {
+	// Words join with single spaces; only the joined whole is trimmed, so
+	// a word's own edge spacing survives (§2.3: the prompt rides verbatim).
+	got, err := readPrompt("", []string{"fix", "the", "bug"})
+	if err != nil {
+		t.Fatalf("readPrompt: %v", err)
+	}
+	if got != "fix the bug" {
+		t.Errorf("prompt = %q, want the words joined with spaces", got)
+	}
+	got, err = readPrompt("", []string{"  spaced words  "})
+	if err != nil {
+		t.Fatalf("readPrompt: %v", err)
+	}
+	if got != "spaced words" {
+		t.Errorf("prompt = %q, want the outer whitespace trimmed", got)
+	}
+}
+
+func TestCLIDeliveryShape(t *testing.T) {
+	spec := cliDelivery()
+	if spec.Name != "deliver" {
+		t.Errorf("delivery name %q, want deliver", spec.Name)
+	}
+	var schema struct {
+		Required   []string `json:"required"`
+		Properties map[string]struct {
+			Type string `json:"type"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(spec.Schema, &schema); err != nil {
+		t.Fatalf("delivery schema: %v", err)
+	}
+	if len(schema.Required) != 1 || schema.Required[0] != "summary" {
+		t.Errorf("schema required %v, want [summary]", schema.Required)
+	}
+	if schema.Properties["summary"].Type != "string" {
+		t.Errorf("summary property %q, want string", schema.Properties["summary"].Type)
+	}
+}
+
+func TestViewerHelpers(t *testing.T) {
+	if got := firstLine("one\ntwo"); got != "one" {
+		t.Errorf("firstLine = %q, want one", got)
+	}
+	if got := firstLine("solo"); got != "solo" {
+		t.Errorf("firstLine = %q, want solo", got)
+	}
+	if got := moneyText(0); got != "—" {
+		t.Errorf("moneyText(0) = %q, want the dash of a tokens-only round", got)
+	}
+	if got := moneyText(0.25); got != "$0.2500" {
+		t.Errorf("moneyText = %q, want $0.2500", got)
+	}
+	if got := clipRunes("abcdefg", 3); got != "abc…" {
+		t.Errorf("clipRunes = %q", got)
+	}
+	if got := clipRunes("aé日x", 3); got != "aé日…" {
+		t.Errorf("clipRunes split a rune: %q", got)
+	}
+}

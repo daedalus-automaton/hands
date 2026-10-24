@@ -115,6 +115,43 @@ func (s *Store) NewSession(ctx context.Context, meta json.RawMessage) (string, e
 	return id, nil
 }
 
+// SessionRow is one listing row of `hands sessions` (§2.2): the token,
+// when the conversation opened, its opaque meta, and how many messages it
+// carries.
+type SessionRow struct {
+	UUID     string          `json:"uuid"`
+	Created  time.Time       `json:"created"`
+	Meta     json.RawMessage `json:"meta"`
+	Messages int64           `json:"messages"`
+}
+
+// List returns every stored session, newest first. UUIDv7 tokens sort by
+// creation time, so the store's primary key orders listings for free.
+func (s *Store) List(ctx context.Context) ([]SessionRow, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT s.uuid, s.created, s.meta, COUNT(m.seq)
+		 FROM sessions s LEFT JOIN messages m ON m.session = s.uuid
+		 GROUP BY s.uuid, s.created, s.meta
+		 ORDER BY s.created DESC, s.uuid DESC`)
+	if err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
+	defer rows.Close()
+	var out []SessionRow
+	for rows.Next() {
+		var r SessionRow
+		var ms int64
+		var meta string
+		if err := rows.Scan(&r.UUID, &ms, &meta, &r.Messages); err != nil {
+			return nil, fmt.Errorf("list sessions: %w", err)
+		}
+		r.Created = time.UnixMilli(ms).UTC()
+		r.Meta = json.RawMessage(meta)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // Append inserts one completed message on arrival (§5.2) — the store never
 // holds a partially streamed turn — assigning the session's next gapless
 // seq, which it returns. The session must exist (NewSession); an unknown
