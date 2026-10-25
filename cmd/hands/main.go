@@ -32,6 +32,8 @@ func run(args []string) error {
 		return cmdRound(args[2:], args[1])
 	case "export":
 		return cmdExport(args[1:])
+	case "serve":
+		return cmdServe(args[1:])
 	case "sessions":
 		return cmdSessions(args[1:])
 	case "config":
@@ -64,6 +66,8 @@ func usage(w io.Writer) {
       Continue a stored session with a new prompt.
   hands export <uuid>
       Print the session's store rows as JSONL.
+  hands serve
+      Serve rounds over WebSocket on ~/.config/hands/hands.sock.
   hands sessions
       List stored sessions, newest first.
   hands config init

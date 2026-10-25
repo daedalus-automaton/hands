@@ -23,6 +23,7 @@ hands round [-f prompt.md] [--format text|json] [prompt words...]
 hands resume <uuid> [-f prompt.md] [--format text|json] [prompt words...]
 hands export <uuid>
 hands sessions
+hands serve
 hands config init
 ```
 
@@ -32,6 +33,29 @@ hands config init
 - `hands export <uuid>` prints the session's store rows as JSONL — the grep/probe lens over the durable truth (§2.2).
 - `hands sessions` lists stored sessions, newest first, with message counts.
 - `hands config init` writes the default `~/.config/hands/config.yaml`; it refuses to overwrite an existing file.
+
+## Serve (WebSocket transport)
+
+`hands serve` hosts the same loop behind a WebSocket transport for process-separated consumers (§5.1, R9/R10). It listens on the hardcoded unix socket `~/.config/hands/hands.sock`, created with mode 0600 — the socket's filesystem permissions are the auth: no token, no TCP. A second serve on a socket a live process still answers refuses to start; a stale socket from a dead process is replaced. One connection carries both directions as JSON envelope frames; the event inside is the exact `protocol.Event` the CLI's `--format json` face speaks (D9), with `round_id` and `seq` riding in the event itself.
+
+Caller → hands frames:
+
+```json
+{"op":"start","request":{...protocol.Request...}}
+{"op":"cancel","round_id":"r1"}
+{"op":"attach","round_id":"r1","after_seq":4}
+```
+
+- `start` runs one round on the connection that sent it and streams its events from the first. `round_id` is caller-minted and cannot be reused within the serve process's lifetime — a round's buffer is the attach key (§5.3).
+- `cancel` cooperatively kills a live round; the round's own `failed` terminal is the answer (the vocabulary has no ack frames). Canceling a finished round is a silent no-op.
+- `attach` re-rides a round from a cursor: it replays every buffered event with `seq > after_seq` (omitted or `-1` = from the first), then rides live. Buffers are in memory per round for the serve process's lifetime, terminal included, so a late attach gets the whole round. After a serve restart there is nothing to replay — re-drive through the session UUID (`session` on a new `start`) instead (§5.3).
+
+Hands → caller frames: `{"op":"event","event":{...protocol.Event...}}` — exactly one terminal event last, as everywhere.
+
+- Backpressure never blocks a round: each connection has its own bounded outbound queue, and a consumer that falls too far behind is disconnected — it reattaches with its cursor to receive the gap.
+- Control-plane mistakes — unknown round, cursor past the round's end, reused or missing `round_id`, unknown op, an unparseable frame — arrive as connection-local `failed` events with `seq` `-1`; they are never buffered into a round's history.
+- Liveness is two layers: WebSocket ping/pong per connection (a missed pong drops the connection), stream-silence per round unchanged (§2.8).
+- Shutdown on SIGINT/SIGTERM cancels live rounds through their terminal events and waits for them — a braked round runs out its own closing window — then flushes every connected rider's queue (bounded: a rider that cannot read within the grace loses its tail and reattaches for the gap) before dropping the connections and removing the socket; sessions persist in `hands.db`, so callers resume by UUID (§5.3).
 
 ## Configuration
 
@@ -44,7 +68,3 @@ hands config init
 - `~/.config/hands/skills/` and `<worktree>/.hands/skills/` — skills: named markdown files whose first heading is the description. The system prompt carries only the index; the model fetches a body with `read` (skill files may use their absolute path — the only absolute paths the read path accepts).
 - Assembly order is fixed and cache-stable (§2.9): harness rules → environment → global context → local context → imported CLI context → caller system additions → skills index → repo map. The system prompt assembles once per `loop.Run` and stays byte-identical for the round.
 - Unattended by design: hands never asks for permission mid-round. The path jail confines what tools may touch; it does not sandbox — wrap hands in your own isolation layer (§2.3).
-
-## Still to come
-
-- `hands serve` — the WebSocket transport over the unix socket (§5.1): TODO.
