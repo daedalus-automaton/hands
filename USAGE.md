@@ -1,16 +1,18 @@
 # hands — usage
 
-hands is consumed by linking the Go module and calling `loop.Run` in-process (typed request and events from the top-level `protocol` package — the embedder-facing stability contract), or by driving the standalone `hands` CLI. Both faces run the same conversation loop; the CLI is the product face and the probe.
+hands is consumed by linking the Go module and calling `Run` in-process from the top-level `hands` package — the embedder's public face, forwarding to the internal loop (typed request and events from the `protocol` package, the stability contract) — or by driving the standalone `hands` CLI. Both faces run the same conversation loop; the CLI is the product face and the probe.
 
 ## Module face
 
 ```go
-term, err := loop.Run(ctx, provider, store, toolSet, protocol.Request{...}, loop.Knobs{...}, func(ev protocol.Event) { ... })
+term, err := hands.Run(ctx, provider, store, toolSet, protocol.Request{...}, hands.Knobs{...}, func(ev protocol.Event) { ... })
 ```
 
+- The `hands` package is the only surface an external module can link: Go's `internal` rule bars everything beneath `internal/`, so the façade aliases every type an embedder names (`hands.Provider`, `hands.SessionStore`, `hands.Tools`, `hands.Knobs`, `hands.Store`, `hands.Server`) and forwards the constructors — `hands.NewProvider(cfg, prices)`, `hands.OpenStore(path)`, `hands.DefaultStorePath()`, `hands.NewTools(worktree, delivery, skillsDirs...)`, `hands.NewServer(ctx, p, store, knobs)`, `hands.Listen()`, `hands.SocketPath()`.
+
 - `protocol.Request` carries the round: caller-minted `RoundID`, `Session` (empty = fresh conversation, otherwise the UUID from a previous round's `started` event), `Worktree` (the jail root, resolved by you), `Prompt`, `System` additions, the `Delivery` spec (tool name + JSON schema), and `Budget` caps (USD cents, tokens, tool calls, wall clock; zero = configured default, never unlimited).
-- `loop.Knobs` carries the configured defaults: `WarnFrac` (budget warning threshold, default 0.70), `DefaultUSDCents` (the `run.budget_usd_cents` value), and `Imports` (the `context.import` list for system assembly).
-- `loop.Run` returns the round's one terminal event — `delivered` or `partial` with a nil error, `failed` with a classified error (`errors.Is` against the `protocol.Err*` sentinels). Every fact of the round arrives through the emit callback: `started` (session UUID first, so you can record it before completion), `tool_call`, `tool_result` (truncated), `usage`, `note`, `warning`, and exactly one terminal event last.
+- `hands.Knobs` carries the configured defaults: `WarnFrac` (budget warning threshold, default 0.70), `DefaultUSDCents` (the `run.budget_usd_cents` value), and `Imports` (the `context.import` list for system assembly).
+- `hands.Run` returns the round's one terminal event — `delivered` or `partial` with a nil error, `failed` with a classified error (`errors.Is` against the `protocol.Err*` sentinels). Every fact of the round arrives through the emit callback: `started` (session UUID first, so you can record it before completion), `tool_call`, `tool_result` (truncated), `usage`, `note`, `warning`, and exactly one terminal event last.
 - Sessions persist in `~/.config/hands/hands.db` (SQLite, WAL): every completed message INSERTs on arrival, a resume replays the rows, and failed rounds land there too. Passing the same `Session` UUID after a crash or a restart rebuilds the conversation — recovery is replay, never forensics (§5.3).
 - The tool set comes from `tools.New(worktree, delivery, skillsDirs...)`: `list`, `read`, `grep`, `glob`, `note`, `edit`, `write`, `webfetch`, and the delivery tool, all jailed to the worktree (§2.3). The optional extra roots open the skills directories to the `read` path only.
 - Budgets brake independently: at 70% of any cap a warning rides the next tool result and the event stream; an exceeded cap flips the round into a closing phase — delivery tool only, forced call, fresh 60s window on a non-cancellable context — and the round ends `partial` with the brake named, or `failed` if nothing delivers. A USD cap only counts when a cost figure exists (`cost_source` says which); a tokens-only provider leaves the money brake dormant and the token/call/wall brakes carry the round.
@@ -38,7 +40,7 @@ hands config init
 
 `hands serve` hosts the same loop behind a WebSocket transport for process-separated consumers (§5.1, R9/R10). It listens on the hardcoded unix socket `~/.config/hands/hands.sock`, created with mode 0600 — the socket's filesystem permissions are the auth: no token, no TCP. A second serve on a socket a live process still answers refuses to start; a stale socket from a dead process is replaced. One connection carries both directions as JSON envelope frames; the event inside is the exact `protocol.Event` the CLI's `--format json` face speaks (D9), with `round_id` and `seq` riding in the event itself.
 
-Caller → hands frames:
+Caller → hands frames (the envelope is versioned: `v` names the caller's version and may be omitted, meaning the pre-versioning shape; a frame naming a version newer than the server speaks is refused with a connection-local `failed` event):
 
 ```json
 {"op":"start","request":{...protocol.Request...}}
@@ -48,7 +50,7 @@ Caller → hands frames:
 
 - `start` runs one round on the connection that sent it and streams its events from the first. `round_id` is caller-minted and cannot be reused within the serve process's lifetime — a round's buffer is the attach key (§5.3).
 - `cancel` cooperatively kills a live round; the round's own `failed` terminal is the answer (the vocabulary has no ack frames). Canceling a finished round is a silent no-op.
-- `attach` re-rides a round from a cursor: it replays every buffered event with `seq > after_seq` (omitted or `-1` = from the first), then rides live. Buffers are in memory per round for the serve process's lifetime, terminal included, so a late attach gets the whole round. After a serve restart there is nothing to replay — re-drive through the session UUID (`session` on a new `start`) instead (§5.3).
+- `attach` re-rides a round from a cursor: it replays every buffered event with `seq > after_seq` (omitted or `-1` = from the first), then rides live. The newest 64 finished rounds keep their in-memory buffers, terminal included, so a late attach gets the whole round; older buffers are evicted to keep a live daemon's memory bounded, and attaching to an evicted round answers "buffer no longer kept" — itself remembered only for the newest 64 evicted rounds, so an id evicted from even that answers "no such round" — re-drive through the session UUID (`session` on a new `start`) instead, the same path a serve restart sends you down (§5.3).
 
 Hands → caller frames: `{"op":"event","event":{...protocol.Event...}}` — exactly one terminal event last, as everywhere.
 
@@ -59,12 +61,14 @@ Hands → caller frames: `{"op":"event","event":{...protocol.Event...}}` — exa
 
 ## Configuration
 
-`~/.config/hands/config.yaml` — provider-only (§4): `provider.type` (`anthropic` | `openai`, required), `url` (the endpoint base — a value already naming the full path, e.g. an OpenAI-compatible `…/v4/chat/completions`, is used verbatim), `key`, `model`, `timeout_ms`, `context_tokens` (the window-preflight sizing knob, default 200000), `max_output_tokens`, `thinking`. Plus `context.import` (CLI names whose global context embeds read-only — `claude` today) and `run` (`budget_usd_cents`, `warn_frac`). Unknown fields anywhere are load errors. Credentials can also ride per-request for module consumers (D2); the CLI takes them from this file.
+`~/.config/hands/config.yaml` — provider-only (§4): `provider.type` (`anthropic` | `openai`, required), `url` (the endpoint base — a value already naming the full path, e.g. an OpenAI-compatible `…/v4/chat/completions`, is used verbatim), `key`, `model`, `timeout_ms` (bounds each attempt — dial, the request write, and the wait for response headers — and, per read, a silent response body; never the whole exchange: a long stream may legitimately run far past it, and stream liveness is the round's stream-silence watchdog), `context_tokens` (the window-preflight sizing knob, default 200000), `max_output_tokens`, `thinking`. Plus `context.import` (CLI names whose global context embeds read-only — `claude` today) and `run` (`budget_usd_cents`, `warn_frac`). Unknown fields anywhere are load errors. Credentials can also ride per-request for module consumers (D2); the CLI takes them from this file.
+
+The §3.4 price table (`cost_source: price_table`) is an embedder capability — `hands.NewProvider`'s second argument; the CLI passes nil and runs `tokens_only` or `reported`. Set `HANDS_LOG=debug` for an operational stderr log at the seams the event stream cannot see (wire retries, the serve lifecycle); unset, hands logs nothing.
 
 ## Context and skills
 
 - `~/.config/hands/context/*.md` — operator-authored global context, embedded in every round.
 - `<worktree>/.hands/HANDS.md` and `<worktree>/.hands/context/*.md` — project-authored local context.
 - `~/.config/hands/skills/` and `<worktree>/.hands/skills/` — skills: named markdown files whose first heading is the description. The system prompt carries only the index; the model fetches a body with `read` (skill files may use their absolute path — the only absolute paths the read path accepts).
-- Assembly order is fixed and cache-stable (§2.9): harness rules → environment → global context → local context → imported CLI context → caller system additions → skills index → repo map. The system prompt assembles once per `loop.Run` and stays byte-identical for the round.
+- Assembly order is fixed and cache-stable (§2.9): harness rules → environment → global context → local context → imported CLI context → caller system additions → skills index → repo map. The system prompt assembles once per `hands.Run` and stays byte-identical for the round.
 - Unattended by design: hands never asks for permission mid-round. The path jail confines what tools may touch; it does not sandbox — wrap hands in your own isolation layer (§2.3).

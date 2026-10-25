@@ -30,8 +30,14 @@ func (o *openaiWire) Stream(ctx context.Context, conv []protocol.Message, tools 
 	if err != nil {
 		return nil, wireErr(protocol.ErrTerminal, 0, "encode", err.Error())
 	}
-	resp, err := o.do(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, o.url, bytes.NewReader(body))
+	// The request rides its own derived context (R3): the idle body's
+	// timer cancels it to break a silent read without touching ctx, so
+	// the trip surfaces as a retriable stream failure, never a kill.
+	// stream still sees ctx — the caller's — so a caller cancellation
+	// ends the stream quietly, as before.
+	rctx, cancel := context.WithCancel(ctx)
+	resp, err := o.do(rctx, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(rctx, http.MethodPost, o.url, bytes.NewReader(body))
 		if err != nil {
 			return nil, err
 		}
@@ -43,17 +49,22 @@ func (o *openaiWire) Stream(ctx context.Context, conv []protocol.Message, tools 
 		return req, nil
 	}, o.parseError)
 	if err != nil {
+		cancel()
 		return nil, err
 	}
 	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
 		// A 200 that is not SSE is a deviant gateway answering in prose:
-		// classify its body instead of parsing garbage (§2.1).
-		b := readErrorBody(resp.Body)
-		resp.Body.Close()
+		// classify its body instead of parsing garbage (§2.1). The drain
+		// is deadline-bounded like every non-streaming read (§2.1);
+		// tripping the wire context on its deadline is safe here — the
+		// path never retries, and the body's close already released its
+		// own attempt context.
+		b := drainBody(resp, cancel, o.idle)
+		cancel()
 		return nil, o.parseError(resp.StatusCode, b)
 	}
 	out := make(chan WireEvent, 64)
-	go o.stream(ctx, resp.Body, out)
+	go o.stream(ctx, &idleBody{r: resp.Body, idle: o.idle, cancel: cancel}, out)
 	return out, nil
 }
 

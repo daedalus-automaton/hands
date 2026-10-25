@@ -7,11 +7,13 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/daedalus-automaton/hands/internal/logging"
 	"github.com/daedalus-automaton/hands/protocol"
 )
 
@@ -50,8 +52,18 @@ const (
 	opEvent  = "event"
 )
 
+// wireVersion is the envelope version this server speaks (R4): caller
+// frames may name theirs in `v`, and one naming a newer version is
+// refused with a typed reject — a future client meets a typed error, not
+// undefined JSON drift. Absent means 0, the pre-versioning callers, and
+// is accepted. Hands frames stay exactly {op, event} (D9): the outbound
+// shape is the pinned, documented contract, and this server is the thing
+// a future client must be able to detect and decline.
+const wireVersion = 1
+
 // inFrame is one caller frame: the op plus whichever fields it carries.
 type inFrame struct {
+	V        int              `json:"v,omitempty"` // envelope version; 0 = pre-versioning caller
 	Op       string           `json:"op"`
 	Request  protocol.Request `json:"request"`   // start
 	RoundID  string           `json:"round_id"`  // cancel, attach
@@ -88,6 +100,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	conn.SetReadLimit(maxFrameBytes)
+	logging.Debug("serve: connection opened")
 	// The connection's context is its own: shutdown never cancels it, so
 	// the write pumps keep draining while the server flushes riders.
 	// Closing the connection is flushRiders' job, after the rounds finish.
@@ -104,6 +117,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		for _, rd := range c.attached {
 			rd.dropConn(c)
 		}
+		logging.Debug("serve: connection closed", "rode", len(c.attached))
 		c.drop()
 	}()
 	go c.writePump()
@@ -135,6 +149,14 @@ func (c *client) readLoop() {
 
 // dispatch answers one caller frame. Runs on the read loop's goroutine.
 func (c *client) dispatch(f inFrame) {
+	if f.V > wireVersion {
+		id := f.RoundID // a start frame carries its id in the request
+		if id == "" {
+			id = f.Request.RoundID
+		}
+		c.reject(id, fmt.Sprintf("serve: frame version %d unsupported — this server speaks %d", f.V, wireVersion))
+		return
+	}
 	switch f.Op {
 	case opStart:
 		c.srv.start(c, f.Request)

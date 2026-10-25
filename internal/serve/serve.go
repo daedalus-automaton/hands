@@ -3,24 +3,29 @@
 // process-separated and remote callers. One JSON envelope rides both
 // directions of a connection — the caller's `start`/`cancel`/`attach` and
 // hands's `event` frames, the latter wrapping the exact protocol.Event the
-// CLI's --format json face speaks (D9).
+// CLI's --format json face speaks (D9). The envelope is versioned (R4):
+// caller frames may name their version in `v`, and one naming a version
+// newer than this server speaks is refused with a typed reject.
 //
-// Every round's events are buffered in memory (index == seq) for the serve
-// process's lifetime, terminal included. attach(round_id, after_seq)
-// replays the gap and then rides live; a consumer too slow for its own
-// bounded queue is disconnected — never blocking the round — and reattaches
-// with its cursor. A consumer reattaching after a serve restart finds no
-// buffer and re-drives through its session UUID instead (§5.3).
+// Every round's events are buffered in memory (index == seq), terminal
+// included. attach(round_id, after_seq) replays the gap and then rides
+// live; a consumer too slow for its own bounded queue is disconnected —
+// never blocking the round — and reattaches with its cursor. The newest
+// keepBuffers finished rounds retain their buffers; past that they are
+// evicted so a live daemon's memory stays bounded (R2), and a late attach
+// to an evicted round answers "buffer gone" — the consumer re-drives
+// through its session UUID (§5.3), the same path a serve restart sends it
+// down.
 //
 // Liveness is two layers: WS ping/pong per connection here, stream-silence
 // per round unchanged in the loop (§2.8). Auth is the socket's filesystem
 // permissions (R10): mode 0600 on ~/.config/hands/hands.sock — no token,
 // no TCP; remote transports would bring their own.
 //
-// Control-plane mistakes (unknown round, cursor past the end, reused or
-// missing round_id, unknown op) are answered with a connection-local
-// failed event carrying seq -1: typed, never buffered, never part of any
-// round's history.
+// Control-plane mistakes (unknown round, evicted buffer, cursor past the
+// end, reused or missing round_id, unknown op, a too-new envelope
+// version) are answered with a connection-local failed event carrying
+// seq -1: typed, never buffered, never part of any round's history.
 package serve
 
 import (
@@ -30,10 +35,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	hctx "github.com/daedalus-automaton/hands/internal/context"
+	"github.com/daedalus-automaton/hands/internal/logging"
 	"github.com/daedalus-automaton/hands/internal/loop"
 	"github.com/daedalus-automaton/hands/internal/provider"
 	"github.com/daedalus-automaton/hands/internal/session"
@@ -50,12 +57,10 @@ func SocketPath() (string, error) {
 	return filepath.Join(home, ".config", "hands", "hands.sock"), nil
 }
 
-// Listen opens the serve socket (§5.1, R9). A socket a live process still
-// answers is refused — probe-dialed, never assumed stale — and a stale one
-// from a dead process is removed. The fresh socket binds beside its final
-// name, is chmod 0600, and is renamed into place, so it is never
-// reachable at a permissive mode: the permission is the auth (R10) and
-// must not ride the process umask.
+// Listen opens the serve socket (§5.1, R9): the socket's home is ready
+// (no live process still serving the name, no stale file in the way), a
+// fresh 0600 listener is bound and renamed into place. The permission is
+// the auth (R10) and must not ride the process umask.
 // ponytail: probe-then-bind has a TOCTOU window a lock file would close;
 // nothing has asked for one yet.
 func Listen() (net.Listener, error) {
@@ -63,19 +68,35 @@ func Listen() (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := clearSocketPath(path); err != nil {
+		return nil, err
+	}
+	return bindSocket(path)
+}
+
+// clearSocketPath makes the socket's home and name ready to bind: the
+// directory exists, a socket a live process still answers is refused —
+// probe-dialed, never assumed stale — and a stale one from a dead process
+// is removed.
+func clearSocketPath(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
+		return err
 	}
-	if _, err := os.Stat(path); err == nil {
-		if live(path) {
-			return nil, fmt.Errorf("serve: %s is already served by another hands process", path)
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil
 		}
-		if err := os.Remove(path); err != nil {
-			return nil, err
-		}
-	} else if !os.IsNotExist(err) {
-		return nil, err
+		return err
 	}
+	if live(path) {
+		return fmt.Errorf("serve: %s is already served by another hands process", path)
+	}
+	return os.Remove(path)
+}
+
+// bindSocket binds beside the final name, chmods it 0600, and renames it
+// into place, so it is never reachable at a permissive mode.
+func bindSocket(path string) (net.Listener, error) {
 	bind := path + ".bind"
 	if err := os.Remove(bind); err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -106,10 +127,20 @@ func live(path string) bool {
 	return true
 }
 
+// keepBuffers is how many finished rounds' event buffers the registry
+// retains for late attaches (§5.3). A daemon would otherwise accumulate
+// every round ever run — the process's one unbounded growth — and the
+// §5.3 recovery path (re-drive through the session UUID) makes release
+// safe. ponytail: a count, not a TTL or byte cap; nothing has asked for
+// either.
+const keepBuffers = 64
+
 // Server is the serve transport: one provider, one store, and the round
 // registry every connection multiplexes against (§5.1). Round ids are
-// never reused: a round's buffer is the attach key (§5.3) and lives for
-// the process lifetime.
+// never reused: a round's buffer is the attach key (§5.3), retained up to
+// keepBuffers finished rounds and evicted after — the id is remembered so
+// a late attach answers "buffer gone" instead of conflating eviction with
+// a bad round id (§5.3).
 type Server struct {
 	ctx      context.Context
 	provider provider.Provider
@@ -118,6 +149,7 @@ type Server struct {
 
 	mu       sync.Mutex
 	rounds   map[string]*round
+	evicted  []string       // FIFO of evicted buffer ids, capped at keepBuffers
 	stopping bool           // set under mu before shutdown waits; start refuses past it
 	wg       sync.WaitGroup // one tick per round goroutine; Serve waits for them all
 }
@@ -206,7 +238,9 @@ func (s *Server) start(c *client, req protocol.Request) {
 	go r.run(ctx, req)
 }
 
-// attach answers an attach frame: replay from the caller's cursor.
+// attach answers an attach frame: replay from the caller's cursor. A
+// round whose buffer was evicted is not "no such round": the caller did
+// nothing wrong, so the answer names the recovery path (§5.3).
 func (s *Server) attach(c *client, id string, after int64) {
 	if c.attached[id] != nil {
 		c.reject(id, "serve: already attached to round "+id)
@@ -214,9 +248,14 @@ func (s *Server) attach(c *client, id string, after int64) {
 	}
 	s.mu.Lock()
 	r := s.rounds[id]
+	gone := r == nil && slices.Contains(s.evicted, id)
 	s.mu.Unlock()
 	if r == nil {
-		c.reject(id, "serve: no such round: "+id)
+		if gone {
+			c.reject(id, "serve: round "+id+"'s buffer is no longer kept — re-drive through its session UUID (§5.3)")
+		} else {
+			c.reject(id, "serve: no such round: "+id)
+		}
 		return
 	}
 	if err := r.attach(c, after); err != nil {
@@ -244,10 +283,11 @@ type round struct {
 	id     string
 	cancel context.CancelFunc
 
-	mu     sync.Mutex
-	events []protocol.Event // the full round, terminal included; index == Seq
-	conns  map[*client]bool // connections receiving live events; dead once done
-	done   bool             // the terminal is buffered; nothing more comes
+	mu         sync.Mutex
+	events     []protocol.Event // the full round, terminal included; index == Seq
+	conns      map[*client]bool // connections receiving live events; dead once done
+	done       bool             // the terminal is buffered; nothing more comes
+	finishedAt time.Time        // eviction orders finished rounds by it
 }
 
 // emit is the loop's emit callback: buffer the event, then fan it out.
@@ -309,6 +349,44 @@ func (r *round) finish() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.done = true
+	r.finishedAt = time.Now()
+}
+
+// evict bounds the registry (R2), called after a round finishes: the
+// newest keepBuffers finished rounds keep their buffers for late attaches,
+// older ones are released and their ids remembered for the typed
+// late-attach answer. Riders of a released round lose nothing — a finished
+// round emits nothing more, and their pumps drain the queues they hold —
+// only the shutdown flush's grace wait skips them. Shutdown skips eviction
+// entirely so flushRiders always sees every round. Release lags until the
+// next finish: a daemon runs rounds, so the registry catches up on the
+// next one. Lock order s.mu → r.mu matches flushRiders.
+func (s *Server) evict() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopping {
+		return
+	}
+	var finished []*round
+	for _, r := range s.rounds {
+		r.mu.Lock()
+		releasable := r.done
+		r.mu.Unlock()
+		if releasable {
+			finished = append(finished, r)
+		}
+	}
+	if len(finished) <= keepBuffers {
+		return
+	}
+	slices.SortFunc(finished, func(a, b *round) int { return a.finishedAt.Compare(b.finishedAt) })
+	for _, r := range finished[:len(finished)-keepBuffers] {
+		delete(s.rounds, r.id)
+		s.evicted = append(s.evicted, r.id)
+	}
+	if n := len(s.evicted) - keepBuffers; n > 0 {
+		s.evicted = s.evicted[n:]
+	}
 }
 
 // riders snapshots the connections riding the round.
@@ -338,6 +416,10 @@ func (r *round) run(ctx context.Context, req protocol.Request) {
 		}
 	}
 	if err != nil {
+		// The event stream carries the classified failure to the caller;
+		// the log line is for the operator (R6) — a store failure that
+		// killed a round is invisible everywhere else.
+		logging.Warn("serve: round died before the loop's terminal", "round", req.RoundID, "err", err.Error())
 		r.emit(protocol.Event{
 			RoundID: req.RoundID,
 			Seq:     int64(len(r.events)), // nothing was emitted: this is the first
@@ -346,4 +428,5 @@ func (r *round) run(ctx context.Context, req protocol.Request) {
 		})
 	}
 	r.finish()
+	r.srv.evict()
 }

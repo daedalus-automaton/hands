@@ -2,10 +2,12 @@ package provider
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/daedalus-automaton/hands/protocol"
 )
@@ -21,6 +23,49 @@ const maxSSELine = 8 << 20
 // errSSEStop is the scanSSE handler's clean stop: the wire itself said the
 // stream is over ([DONE], message_stop), or the consumer went away.
 var errSSEStop = errors.New("sse: stop")
+
+// idleBody bounds one body read: a stream silent past idle has its
+// request context canceled, unblocking the read as an ordinary stream
+// failure — retriable, so the loop re-sends (§3.4) — instead of hanging
+// the round. The caller's own context is untouched, so the loop never
+// mistakes an idle trip for a kill. This is the wire-side backstop
+// (§2.1 "a stuck read can never hang a round"); the loop's stream-silence
+// watchdog (§2.8) remains the clock that owns rounds.
+type idleBody struct {
+	r      io.ReadCloser
+	idle   time.Duration
+	cancel context.CancelFunc // cancels the request context, not the caller's
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	t := time.AfterFunc(b.idle, b.cancel)
+	n, err := b.r.Read(p)
+	t.Stop()
+	return n, err
+}
+
+// Close cancels the request context — releasing it even when the scan
+// ended without a silent read — and closes the body.
+func (b *idleBody) Close() error {
+	b.cancel()
+	return b.r.Close()
+}
+
+// attemptBody is one do attempt's 2xx response body: its Close releases
+// the attempt's own context. The deadline that bounds the non-streaming
+// drains and the idle trip that bounds the SSE body both end up aborting
+// reads through the attempt context, so the attempt dies exactly with the
+// body that owns it — never before (a live stream needs it), never after
+// (a finished attempt must not linger).
+type attemptBody struct {
+	io.ReadCloser
+	release context.CancelFunc
+}
+
+func (b attemptBody) Close() error {
+	b.release()
+	return b.ReadCloser.Close()
+}
 
 // capReader is r capped at MaxResponseBytes; reading past the ceiling
 // fails terminally — retrying a flood cannot help.

@@ -10,6 +10,7 @@ package loop
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -17,7 +18,6 @@ import (
 
 	hctx "github.com/daedalus-automaton/hands/internal/context"
 	"github.com/daedalus-automaton/hands/internal/provider"
-	"github.com/daedalus-automaton/hands/internal/session"
 	"github.com/daedalus-automaton/hands/internal/tools"
 	"github.com/daedalus-automaton/hands/protocol"
 )
@@ -57,12 +57,22 @@ type Knobs struct {
 	Imports         []string // context.import names for system assembly
 }
 
+// Store is the loop's view of the session store (§2.2): the three calls a
+// round makes — open, append, replay. *session.Store satisfies it; the
+// interface lives here, with its consumer (R5), so the loop is decoupled
+// from the SQLite implementation and store behavior is substitutable.
+type Store interface {
+	NewSession(ctx context.Context, meta json.RawMessage) (string, error)
+	Append(ctx context.Context, session string, msg protocol.Message) (int64, error)
+	Replay(ctx context.Context, session string) ([]protocol.Message, error)
+}
+
 // Run drives one round (§3.2): the conversation loop over req, emitting
 // typed events on emit and persisting every completed message in store.
 // It returns the round's one terminal event — Delivered and Partial with a
 // nil error, Failed with the classified error. A caller cancellation is
 // cooperative: death routes through a terminal event, class killed (§2.8).
-func Run(ctx context.Context, p provider.Provider, store *session.Store, set *tools.Set, req protocol.Request, knobs Knobs, emit func(protocol.Event)) (protocol.Event, error) {
+func Run(ctx context.Context, p provider.Provider, store Store, set *tools.Set, req protocol.Request, knobs Knobs, emit func(protocol.Event)) (protocol.Event, error) {
 	r, err := newRunner(ctx, p, store, set, req, knobs, emit)
 	if err != nil {
 		return protocol.Event{}, err
@@ -82,7 +92,7 @@ func Run(ctx context.Context, p provider.Provider, store *session.Store, set *to
 type runner struct {
 	ctx          context.Context
 	p            provider.Provider
-	store        *session.Store
+	store        Store
 	set          *tools.Set
 	req          protocol.Request
 	knobs        Knobs
@@ -111,7 +121,7 @@ type runner struct {
 // newRunner validates the request, assembles the system prompt, resolves
 // the session, and seeds the conversation. Failures here precede the
 // `started` event: the round never began, so they return as plain errors.
-func newRunner(ctx context.Context, p provider.Provider, store *session.Store, set *tools.Set, req protocol.Request, knobs Knobs, emit func(protocol.Event)) (*runner, error) {
+func newRunner(ctx context.Context, p provider.Provider, store Store, set *tools.Set, req protocol.Request, knobs Knobs, emit func(protocol.Event)) (*runner, error) {
 	if ctx == nil || p == nil || store == nil || set == nil || emit == nil {
 		return nil, fmt.Errorf("loop: run needs a context, provider, store, tool set, and emit callback")
 	}

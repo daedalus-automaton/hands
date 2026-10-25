@@ -37,14 +37,22 @@ jobs:
           }
           echo "COVERAGE=$coverage" >> "$GITHUB_ENV"
 
-      - name: gocyclo gate (avg <= 4, max <= 10)
+      - name: gocyclo gate (avg <= 4, max <= 10, production files)
         run: |
           go install github.com/fzipp/gocyclo/cmd/gocyclo@v0.6.0
-          gocyclo -over 10 . || {
+          # The gate reads production code only: -ignore drops the test
+          # files, whose table bodies are complexity by construction (red
+          # on a clean checkout when counted). It also makes the step
+          # shell-proof: gocyclo walks the tree itself instead of trusting
+          # a shell's word-split file list, and it exits 0 on a path it
+          # cannot stat, so an unquoted expansion would fail silently
+          # under a non-splitting shell. .golangci.yml mirrors the gate
+          # locally (run.tests: false).
+          gocyclo -over 10 -ignore '_test\.go$' . || {
             echo "::error::functions above max complexity 10 — refactor, never waive"
             exit 1
           }
-          avg=$(gocyclo -avg-short . | tail -1)
+          avg=$(gocyclo -avg-short -ignore '_test\.go$' . | tail -1)
           echo "average complexity: $avg"
           awk -v a="$avg" 'BEGIN { exit !(a <= 4) }' || {
             echo "::error::average complexity $avg above 4 — refactor, never waive"

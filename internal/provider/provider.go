@@ -12,12 +12,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/daedalus-automaton/hands/internal/config"
+	"github.com/daedalus-automaton/hands/internal/logging"
 	"github.com/daedalus-automaton/hands/protocol"
 )
 
@@ -100,10 +103,12 @@ const (
 )
 
 // wire is the plumbing both faces share: resolved knobs, one HTTP client
-// carrying the per-request timeout (§2.1), and the price table.
+// with fine-grained transport timeouts and the per-read idle ceiling
+// (§2.1), and the price table.
 type wire struct {
 	cfg    config.Provider
 	client *http.Client
+	idle   time.Duration // the wire's request clock: per-read silence ceiling on the SSE body, one-shot deadline on non-streaming drains
 	prices Prices
 }
 
@@ -118,7 +123,8 @@ func New(cfg config.Provider, prices Prices) (Provider, error) {
 	}
 	w := wire{
 		cfg:    cfg,
-		client: &http.Client{Timeout: requestTimeout(cfg.TimeoutMS)},
+		client: newClient(requestTimeout(cfg.TimeoutMS)),
+		idle:   requestTimeout(cfg.TimeoutMS),
 		prices: prices,
 	}
 	switch cfg.Type {
@@ -130,6 +136,36 @@ func New(cfg config.Provider, prices Prices) (Provider, error) {
 		return nil, fmt.Errorf("provider: type is required (anthropic or openai)")
 	default:
 		return nil, fmt.Errorf("provider: unknown type %q (want anthropic or openai)", cfg.Type)
+	}
+}
+
+// newClient builds the shared HTTP client. Fine-grained transport
+// timeouts replace the whole-request client timeout (R3): a client-level
+// Timeout covers reading the streamed body too, so a long generation —
+// slow tokens, a reasoning model streaming past the ceiling — dies
+// mid-stream as a transport-shaped error the loop classifies retriable
+// and dutifully re-sends, paying for the tokens twice. No phase of any
+// exchange is left unbounded by the swap: the attempt itself — dial, the
+// request-body write, and the wait for response headers — is bounded per
+// attempt in do at the wire's request clock; the SSE body's reads carry
+// the wire's idle ceiling (the loop's stream-silence watchdog, §2.8,
+// owns the round); every non-streaming drain carries its own one-shot
+// deadline (drainBody). A custom dialer disables HTTP/2 unless it is
+// asked for, and concurrent rounds share this client — so the attempt
+// flag stays on, keeping the default client's h2 when the endpoint
+// speaks it.
+// ponytail: a server dripping bytes under the idle ceiling forever is
+// bounded by the caller's wall brake, not the wire.
+func newClient(headerTimeout time.Duration) *http.Client {
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+			ForceAttemptHTTP2:     true,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: headerTimeout,
+			IdleConnTimeout:       90 * time.Second,
+		},
 	}
 }
 
@@ -161,7 +197,9 @@ func wireTail(path string) string {
 }
 
 // requestTimeout defaults the per-request ceiling: zero config must still
-// mean "a stuck read can never hang a round" (§2.1), never unlimited.
+// mean "a stuck read can never hang a round" (§2.1), never unlimited. It
+// bounds the wait for response headers and, per read, a silent body —
+// not the whole exchange (R3): a stream may legitimately run far past it.
 func requestTimeout(ms int64) time.Duration {
 	if ms <= 0 {
 		return 10 * time.Minute
@@ -201,6 +239,7 @@ func (w *wire) do(ctx context.Context, newReq func() (*http.Request, error), par
 	var last *WireError
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if last != nil {
+			logging.Debug("provider: retrying after failure", "attempt", attempt, "last", last.Msg)
 			if err := waitRetry(ctx, last.After, backoffDelay(attempt)); err != nil {
 				return nil, err
 			}
@@ -209,15 +248,36 @@ func (w *wire) do(ctx context.Context, newReq func() (*http.Request, error), par
 		if err != nil {
 			return nil, wireErr(protocol.ErrTerminal, 0, "request", err.Error())
 		}
-		resp, err := w.client.Do(req)
+		// The attempt rides its own child of the wire context, and the
+		// attempt itself is bounded at the wire's request clock: dial,
+		// the request-body write, and the wait for response headers all
+		// sit inside client.Do, and ResponseHeaderTimeout starts only
+		// once the body is fully written — an endpoint (or an
+		// environment proxy) that accepts the connection and never reads
+		// a large request would stall the write forever, the one phase
+		// the old client.Timeout owned that no timer below reaches.
+		// Tripping the shared wire context instead would poison the
+		// remaining attempts and read to waitRetry as a caller kill, so
+		// every trip here — this bound and the non-streaming drain's
+		// deadline alike — cancels this attempt only.
+		actx, acancel := context.WithCancel(ctx)
+		t := time.AfterFunc(w.idle, acancel)
+		resp, err := w.client.Do(req.WithContext(actx))
+		t.Stop()
 		if err != nil {
+			acancel()
 			last = &WireError{Class: protocol.ErrRetriable, Msg: err.Error(), Err: err}
 			continue
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			// The body outlives this call, so the attempt context's
+			// release rides its Close: the SSE face wraps it in the idle
+			// body, the deviant-200 drain closes it — either way the
+			// attempt's context dies with the body that owns it.
+			resp.Body = attemptBody{ReadCloser: resp.Body, release: acancel}
 			return resp, nil
 		}
-		last = classifyResponse(resp, parseErr)
+		last = classifyResponse(resp, acancel, w.idle, parseErr)
 		if last.Class != protocol.ErrRetriable {
 			return nil, last
 		}
@@ -226,13 +286,29 @@ func (w *wire) do(ctx context.Context, newReq func() (*http.Request, error), par
 }
 
 // classifyResponse drains and closes a non-2xx response into a typed
-// error carrying its Retry-After, if the provider stated one.
-func classifyResponse(resp *http.Response, parseErr func(status int, body []byte) *WireError) *WireError {
-	body := readErrorBody(resp.Body)
-	resp.Body.Close()
-	we := parseErr(resp.StatusCode, body)
+// error carrying its Retry-After, if the provider stated one. The drain
+// is deadline-bounded (drainBody): a stuck error body fails the read,
+// never the round.
+func classifyResponse(resp *http.Response, cancel context.CancelFunc, within time.Duration, parseErr func(status int, body []byte) *WireError) *WireError {
+	we := parseErr(resp.StatusCode, drainBody(resp, cancel, within))
 	we.After = retryAfter(resp.Header)
 	return we
+}
+
+// drainBody reads one non-streaming body — a non-2xx error body or a
+// non-SSE 200 — under a one-shot deadline (§2.1): the attempt bound in do
+// ends at the response headers, the idle ceiling rides only the SSE body,
+// and the loop's watchdog starts only once Stream returns, so this drain
+// owns its clock. At the deadline, cancel trips and the read fails,
+// keeping whatever arrived — an uninformative error body, never a hung
+// round (the phase client.Timeout owned; the fine-grained transport must
+// not lose it).
+func drainBody(resp *http.Response, cancel context.CancelFunc, within time.Duration) []byte {
+	t := time.AfterFunc(within, cancel)
+	defer t.Stop()
+	b := readErrorBody(resp.Body)
+	resp.Body.Close()
+	return b
 }
 
 // backoffDelay is the wait before attempt n (2-based): 500ms doubling,
@@ -247,10 +323,13 @@ func backoffDelay(attempt int) time.Duration {
 	return waitCeiling
 }
 
-// waitRetry sleeps out one retry: the provider's Retry-After when stated,
-// else the exponential backoff — never past waitCeiling (§2.1).
+// waitRetry sleeps out one retry: full jitter over the exponential
+// backoff — concurrent rounds that failed together retry spread across
+// the window, not in lockstep (R7) — or the provider's Retry-After when
+// stated, which stays authoritative (no jitter below the instructed wait)
+// up to waitCeiling (§2.1).
 func waitRetry(ctx context.Context, after, backoff time.Duration) error {
-	d := backoff
+	d := fullJitter(backoff)
 	if after > d {
 		d = after
 	}
@@ -265,6 +344,16 @@ func waitRetry(ctx context.Context, after, backoff time.Duration) error {
 	case <-t.C:
 		return nil
 	}
+}
+
+// fullJitter is the full-jitter wait for a backoff window: uniform over
+// [0, d). One 429 landing on many concurrent rounds must not become a
+// synchronized retry herd (R7).
+func fullJitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	return time.Duration(rand.Int64N(int64(d)))
 }
 
 // retryAfter parses the Retry-After header (delta-seconds or HTTP-date);

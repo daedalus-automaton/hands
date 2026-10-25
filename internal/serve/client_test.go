@@ -181,3 +181,57 @@ func TestServeHeartbeatDropsPeerThatNeverPongs(t *testing.T) {
 		}
 	}
 }
+
+// The envelope is versioned (R4): a frame naming a version newer than the
+// server speaks is refused with a typed reject on every op — the round id
+// under question rides along, and a refused start burns no round id —
+// while the current version and the absent one (pre-versioning callers)
+// are accepted.
+func TestServeFrameVersionGate(t *testing.T) {
+	env := newEnv(t,
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall()}},
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall()}},
+	)
+	conn := dialWS(t, env.sock)
+
+	b, err := json.Marshal(struct {
+		V       int              `json:"v"`
+		Op      string           `json:"op"`
+		Request protocol.Request `json:"request"`
+	}{99, "start", env.request("v-new")})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	sendFrame(t, conn, b)
+	expectReject(t, conn, "v-new", "unsupported")
+
+	// cancel and attach carry their round id at the top level; the gate
+	// answers before dispatch, so the reason is the version, never
+	// "no such round".
+	sendFrame(t, conn, []byte(`{"v":99,"op":"cancel","round_id":"v-x"}`))
+	expectReject(t, conn, "v-x", "unsupported")
+	sendFrame(t, conn, []byte(`{"v":99,"op":"attach","round_id":"v-x"}`))
+	expectReject(t, conn, "v-x", "unsupported")
+
+	// The refused start burned nothing: the same id starts fine unversioned.
+	sendFrame(t, conn, startFrame(env.request("v-new")))
+	events := readUntilTerminal(t, conn, "v-new", 0)
+	if events[len(events)-1].Kind != protocol.EventDelivered {
+		t.Fatalf("terminal is %s, want delivered", events[len(events)-1].Kind)
+	}
+
+	// The version the server speaks is accepted.
+	b, err = json.Marshal(struct {
+		V       int              `json:"v"`
+		Op      string           `json:"op"`
+		Request protocol.Request `json:"request"`
+	}{1, "start", env.request("v-cur")})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	sendFrame(t, conn, b)
+	events = readUntilTerminal(t, conn, "v-cur", 0)
+	if events[len(events)-1].Kind != protocol.EventDelivered {
+		t.Fatalf("terminal is %s, want delivered", events[len(events)-1].Kind)
+	}
+}

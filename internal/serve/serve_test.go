@@ -831,3 +831,65 @@ func TestServeShutdownKillsRoundsAndRefusesLateStarts(t *testing.T) {
 		t.Fatal("rider connection was not dropped after the flush")
 	}
 }
+
+// Buffers are bounded (R2): past keepBuffers finished rounds the oldest
+// buffers are released, and a late attach to one answers the recovery
+// path — typed "no longer kept", distinct from a bad round id — while the
+// newest keepBuffers still replay whole.
+func TestServeEvictedBufferAnswersRecoveryPath(t *testing.T) {
+	const rounds = 66 // keepBuffers + 2: exactly the two oldest are gone
+	turns := make([]fakeTurn, rounds)
+	for i := range turns {
+		turns[i] = fakeTurn{Calls: []protocol.ToolCall{deliverCall()}}
+	}
+	env := newEnv(t, turns...)
+	conn := dialWS(t, env.sock)
+	for i := 0; i < rounds; i++ {
+		id := fmt.Sprintf("evict-%d", i)
+		sendFrame(t, conn, startFrame(env.request(id)))
+		readUntilTerminal(t, conn, id, 0)
+	}
+
+	// A round's eviction runs just after its terminal is buffered, so the
+	// release lags the last read by microseconds; poll briefly.
+	waitEvicted := func(id string) {
+		t.Helper()
+		for attempt := 0; ; attempt++ {
+			if attempt > 100 {
+				t.Fatalf("round %s still buffered — eviction never released it", id)
+			}
+			c := dialWS(t, env.sock)
+			sendFrame(t, c, attachFrame(id, nil))
+			ev := readEvent(t, c, frameTimeout) // attach replays, or rejects with seq -1
+			if ev.Seq == -1 {
+				if ev.Kind != protocol.EventFailed {
+					t.Fatalf("got %s event, want a failed rejection", ev.Kind)
+				}
+				if reason := payloadField(t, ev, "reason").(string); !strings.Contains(reason, "no longer kept") {
+					t.Fatalf("rejection reason %q, want it to name the recovery path", reason)
+				}
+				return
+			}
+			for !isTerminal(ev.Kind) { // not yet evicted: drain the replay, retry
+				ev = readEvent(t, c, frameTimeout)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	waitEvicted("evict-0")
+	waitEvicted("evict-1")
+
+	// The oldest kept buffer — the boundary of the newest keepBuffers —
+	// still replays the whole round.
+	c := dialWS(t, env.sock)
+	sendFrame(t, c, attachFrame("evict-2", nil))
+	got := readUntilTerminal(t, c, "evict-2", 0)
+	if got[0].Seq != 0 {
+		t.Fatalf("kept buffer replayed from seq %d, want 0", got[0].Seq)
+	}
+
+	// An id never seen is still just unknown, not conflated with eviction.
+	c2 := dialWS(t, env.sock)
+	sendFrame(t, c2, attachFrame("never-seen", nil))
+	expectReject(t, c2, "never-seen", "no such round")
+}

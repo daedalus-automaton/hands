@@ -1,6 +1,6 @@
 # hands
 
-**hands** is a standalone agentic harness in Go: one module, one binary, consumable by any orchestrator. It runs the model conversation loop against Anthropic- and OpenAI-compatible wire faces and reports everything as a typed event stream — no opaque agent CLIs, no pid tracking, no stream-dialect parsing, no transcript forensics. Consumers embed it in-process and call `loop.Run` over the [`protocol`](protocol) types, or drive the standalone CLI.
+**hands** is a standalone agentic harness in Go: one module, one binary, consumable by any orchestrator. It runs the model conversation loop against Anthropic- and OpenAI-compatible wire faces and reports everything as a typed event stream — no opaque agent CLIs, no pid tracking, no stream-dialect parsing, no transcript forensics. Consumers embed it in-process and call `Run` from the top-level [`hands`](hands.go) package over the [`protocol`](protocol) types, or drive the standalone CLI.
 
 - Design: [specs/001-bootstrap.md](specs/001-bootstrap.md)
 - Usage: [USAGE.md](USAGE.md)

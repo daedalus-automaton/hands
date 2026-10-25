@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"time"
 
@@ -67,7 +68,10 @@ func (r *runner) send(defs []provider.Tool) (string, []protocol.ToolCall, error)
 			select {
 			case <-r.execCtx().Done():
 				return "", nil, fmt.Errorf("%w: %w", errKilled, r.execCtx().Err())
-			case <-time.After(retryPause):
+			// Full jitter (R7): the wire client already backed off its own
+			// transport attempts; concurrent rounds that failed together
+			// must not re-send in lockstep.
+			case <-time.After(time.Duration(rand.Int64N(int64(retryPause)))):
 			}
 		}
 		text, calls, usage, err := r.once(defs)

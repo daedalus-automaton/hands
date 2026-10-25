@@ -206,3 +206,35 @@ func TestBackoffDelay(t *testing.T) {
 		}
 	}
 }
+
+// The backoff is fully jittered (R7): one 429 landing on many concurrent
+// rounds must not become a synchronized retry herd. The window is [0, d) —
+// never negative, never past the window, and empty windows wait nothing.
+func TestFullJitterStaysInWindow(t *testing.T) {
+	if got := fullJitter(0); got != 0 {
+		t.Fatalf("fullJitter(0) = %s, want 0", got)
+	}
+	if got := fullJitter(-time.Second); got != 0 {
+		t.Fatalf("fullJitter(-1s) = %s, want 0", got)
+	}
+	for _, d := range []time.Duration{time.Nanosecond, time.Millisecond, 50 * time.Millisecond} {
+		for i := 0; i < 200; i++ {
+			if got := fullJitter(d); got < 0 || got >= d {
+				t.Fatalf("fullJitter(%s) = %s, outside [0, %s)", d, got, d)
+			}
+		}
+	}
+}
+
+// A stated Retry-After stays authoritative (R7): the jitter spreads the
+// computed backoff only — an instructed wait is never shortened below
+// what the provider asked for (§2.1).
+func TestWaitRetryKeepsStatedWait(t *testing.T) {
+	start := time.Now()
+	if err := waitRetry(context.Background(), time.Second, 0); err != nil {
+		t.Fatalf("waitRetry: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < time.Second {
+		t.Fatalf("waitRetry returned after %s, want the stated 1s honored in full", elapsed)
+	}
+}
