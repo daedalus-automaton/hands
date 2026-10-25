@@ -3,3 +3,4 @@
 | # | Spec | Status |
 |---|---|---|
 | 001 | [bootstrap.md](001-bootstrap.md) | design — review resolved (§11), execution-ready |
+| 002 | [subagents.md](002-subagents.md) | design — Q&A resolved (§4, §7.3), execution-ready (§6, §7.4) |
