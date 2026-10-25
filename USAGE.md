@@ -29,8 +29,8 @@ hands serve
 hands config init
 ```
 
-- `hands round` runs one round with the process's working directory as the worktree — called from a folder, hands reads that folder (§2.3). The prompt comes from `-f` or the remaining words. Exit code 0 on `delivered`/`partial`, 1 on `failed`.
-- `hands resume <uuid>` continues a stored session in a new process; the model sees the full replayed history.
+- `hands round` runs one round with the process's working directory as the worktree — called from a folder, hands reads that folder (§2.3). The prompt comes from the remaining words, `-f`, or piped stdin (read only when piped, never a TTY); the words and `-f` together are a usage error. Exit code 0 on `delivered`/`partial`, 1 on `failed`.
+- `hands resume <uuid>` continues a stored session in a new process; the prompt rides the same three channels as `round`, and the model sees the full replayed history.
 - Text mode (default) prints readable progress to stderr — session token, tool calls and results, usage, warnings — and the delivery payload as indented JSON on stdout. `--format json` writes the exact `protocol.Event` stream to stdout, one JSON object per line, and nothing else on stdout (D9).
 - `hands export <uuid>` prints the session's store rows as JSONL — the grep/probe lens over the durable truth (§2.2).
 - `hands sessions` lists stored sessions, newest first, with message counts.

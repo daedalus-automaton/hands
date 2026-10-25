@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -20,9 +21,10 @@ import (
 )
 
 // cmdRound runs one round (verb `round`, or `resume <uuid>` when session
-// is set): worktree from the process cwd (§2.3), prompt from -f or the
-// remaining words, config from the fixed path, events through the viewer
-// (D9). The loop is the same one module consumers call in-process.
+// is set): worktree from the process cwd (§2.3), prompt by the remaining
+// words, -f, or piped stdin, config from the fixed path, events through
+// the viewer (D9). The loop is the same one module consumers call
+// in-process.
 func cmdRound(args []string, resume string) error {
 	prompt, format, err := parseRound(args)
 	if err != nil {
@@ -74,8 +76,8 @@ func cmdRound(args []string, resume string) error {
 	return view.finish(term)
 }
 
-// parseRound parses round's flags and resolves the prompt: -f's file
-// content or the remaining words, and a validated --format.
+// parseRound parses round's flags and resolves the prompt: the remaining
+// words, the -f file, or piped stdin, and a validated --format.
 func parseRound(args []string) (prompt, format string, err error) {
 	fs := flag.NewFlagSet("round", flag.ContinueOnError)
 	promptFile := fs.String("f", "", "read the task prompt from this file")
@@ -111,20 +113,34 @@ func cliDelivery() protocol.DeliverySpec {
 	}
 }
 
-// readPrompt takes the prompt from the -f file, else the remaining words.
+// readPrompt resolves the prompt from its three channels (§5): the
+// positional words, the -f file, or piped stdin — in that order; words and
+// -f together are a usage error, and stdin counts only when piped, never
+// a TTY.
 func readPrompt(file string, words []string) (string, error) {
-	if file != "" {
+	prompt := strings.TrimSpace(strings.Join(words, " "))
+	switch {
+	case prompt != "" && file != "":
+		return "", fmt.Errorf("the prompt comes from one channel: the words after the flags or -f, not both")
+	case prompt != "":
+		return prompt, nil
+	case file != "":
 		raw, err := os.ReadFile(file)
 		if err != nil {
 			return "", err
 		}
 		return string(raw), nil
 	}
-	prompt := strings.TrimSpace(strings.Join(words, " "))
-	if prompt == "" {
-		return "", fmt.Errorf("a prompt is required: -f prompt.md or the words after the flags")
+	if stat, err := os.Stdin.Stat(); err == nil && stat.Mode()&os.ModeCharDevice == 0 {
+		raw, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return "", err
+		}
+		if p := strings.TrimSpace(string(raw)); p != "" {
+			return p, nil
+		}
 	}
-	return prompt, nil
+	return "", fmt.Errorf("a prompt is required: the words after the flags, -f prompt.md, or a piped stdin")
 }
 
 // loadConfig reads the fixed config path with a pointer at config init.

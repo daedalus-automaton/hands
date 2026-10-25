@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,8 +45,8 @@ func TestRunDispatch(t *testing.T) {
 	}
 }
 
-// The round verb's flags: the prompt comes from -f or the remaining words,
-// and --format is a closed set.
+// The round verb's flags: the prompt comes from exactly one channel — the
+// remaining words, -f, or piped stdin — and --format is a closed set.
 func TestParseRound(t *testing.T) {
 	promptFile := filepath.Join(t.TempDir(), "prompt.md")
 	if err := os.WriteFile(promptFile, []byte("do the task\n"), 0o644); err != nil {
@@ -60,7 +61,8 @@ func TestParseRound(t *testing.T) {
 		wantErr    string
 	}{
 		{"words are the prompt", []string{"fix", "the", "bug"}, "fix the bug", "text", ""},
-		{"file wins", []string{"-f", promptFile, "ignored words"}, "do the task\n", "text", ""},
+		{"file alone", []string{"-f", promptFile}, "do the task\n", "text", ""},
+		{"words and file together", []string{"-f", promptFile, "ignored words"}, "", "", "one channel"},
 		{"json format", []string{"--format", "json", "go"}, "go", "json", ""},
 		{"unknown format", []string{"--format", "yaml", "go"}, "", "", "--format must be text or json"},
 		{"no prompt at all", nil, "", "", "a prompt is required"},
@@ -104,6 +106,70 @@ func TestReadPromptJoinsAndTrimsWords(t *testing.T) {
 	}
 	if got != "spaced words" {
 		t.Errorf("prompt = %q, want the outer whitespace trimmed", got)
+	}
+}
+
+// swapStdin points the process's stdin at f for the test's duration.
+func swapStdin(t *testing.T, f *os.File) {
+	t.Helper()
+	old := os.Stdin
+	os.Stdin = f
+	t.Cleanup(func() { os.Stdin = old })
+}
+
+// Piped stdin is the third channel: its content becomes the prompt,
+// trimmed like the words are (§5).
+func TestReadPromptPipedStdin(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(w, "  do the task\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	swapStdin(t, r)
+	t.Cleanup(func() { r.Close() })
+
+	got, err := readPrompt("", nil)
+	if err != nil {
+		t.Fatalf("readPrompt: %v", err)
+	}
+	if got != "do the task" {
+		t.Errorf("prompt = %q, want the piped content trimmed", got)
+	}
+}
+
+// stdin counts only when piped, never a TTY: a whitespace-only pipe falls
+// through to the prompt-required error, and a character device — the shape
+// a terminal presents — yields that same error. Gate-skip and empty read
+// are indistinguishable here (both land on the fall-through); the hang a
+// live TTY would produce is what the gate prevents in the field, and the
+// piped legs above are what pin the read side.
+func TestReadPromptStdinGate(t *testing.T) {
+	r, w, _ := os.Pipe()
+	if _, err := io.WriteString(w, "  \n"); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	swapStdin(t, r)
+	t.Cleanup(func() { r.Close() })
+	_, err := readPrompt("", nil)
+	if err == nil || !strings.Contains(err.Error(), "a prompt is required") {
+		t.Fatalf("whitespace-only pipe: err %v, want a prompt-required error", err)
+	}
+
+	devNull, err := os.Open("/dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devNull.Close()
+	swapStdin(t, devNull)
+	_, err = readPrompt("", nil)
+	if err == nil || !strings.Contains(err.Error(), "a prompt is required") {
+		t.Fatalf("char-device stdin: err %v, want a prompt-required error", err)
 	}
 }
 

@@ -61,9 +61,10 @@ func usage(w io.Writer) {
 
   hands round [-f prompt.md] [--format text|json] [prompt words...]
       Run one round; the process's working directory is the worktree.
-      The prompt comes from -f or the remaining words.
+      The prompt comes from the remaining words, -f, or piped stdin.
   hands resume <uuid> [-f prompt.md] [--format text|json] [prompt words...]
-      Continue a stored session with a new prompt.
+      Continue a stored session with a new prompt (words, -f, or piped
+      stdin).
   hands export <uuid>
       Print the session's store rows as JSONL.
   hands serve
