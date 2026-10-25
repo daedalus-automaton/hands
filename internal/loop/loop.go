@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -72,8 +73,11 @@ type Store interface {
 // It returns the round's one terminal event — Delivered and Partial with a
 // nil error, Failed with the classified error. A caller cancellation is
 // cooperative: death routes through a terminal event, class killed (§2.8).
-func Run(ctx context.Context, p provider.Provider, store Store, set *tools.Set, req protocol.Request, knobs Knobs, emit func(protocol.Event)) (protocol.Event, error) {
-	r, err := newRunner(ctx, p, store, set, req, knobs, emit)
+// extra carries the composition root's optional additions to the working
+// phase's tool set — the task tool (spec 002, §6 step 3); the closing
+// phase swaps to the delivery tool regardless.
+func Run(ctx context.Context, p provider.Provider, store Store, set *tools.Set, req protocol.Request, knobs Knobs, emit func(protocol.Event), extra ...tools.Tool) (protocol.Event, error) {
+	r, err := newRunner(ctx, p, store, set, req, knobs, emit, extra)
 	if err != nil {
 		return protocol.Event{}, err
 	}
@@ -97,6 +101,7 @@ type runner struct {
 	req          protocol.Request
 	knobs        Knobs
 	emit         func(protocol.Event)
+	offered      []tools.Tool // the working phase's tools: the set plus the caller's extras
 	session      string
 	sys          string
 	conv         []protocol.Message
@@ -121,7 +126,7 @@ type runner struct {
 // newRunner validates the request, assembles the system prompt, resolves
 // the session, and seeds the conversation. Failures here precede the
 // `started` event: the round never began, so they return as plain errors.
-func newRunner(ctx context.Context, p provider.Provider, store Store, set *tools.Set, req protocol.Request, knobs Knobs, emit func(protocol.Event)) (*runner, error) {
+func newRunner(ctx context.Context, p provider.Provider, store Store, set *tools.Set, req protocol.Request, knobs Knobs, emit func(protocol.Event), extra []tools.Tool) (*runner, error) {
 	if ctx == nil || p == nil || store == nil || set == nil || emit == nil {
 		return nil, fmt.Errorf("loop: run needs a context, provider, store, tool set, and emit callback")
 	}
@@ -137,6 +142,12 @@ func newRunner(ctx context.Context, p provider.Provider, store Store, set *tools
 	if err != nil {
 		return nil, fmt.Errorf("loop: %w", err)
 	}
+	// The working phase's set is computed once; slices.Concat never
+	// aliases the caller's backing array.
+	offered := set.Tools
+	if len(extra) > 0 {
+		offered = slices.Concat(set.Tools, extra)
+	}
 	r := &runner{
 		ctx:         ctx,
 		p:           p,
@@ -145,6 +156,7 @@ func newRunner(ctx context.Context, p provider.Provider, store Store, set *tools
 		req:         req,
 		knobs:       knobs,
 		emit:        emit,
+		offered:     offered,
 		sys:         sys,
 		budget:      newTracker(req.Budget, knobs.DefaultUSDCents, knobs.WarnFrac),
 		padMsg:      -1,
@@ -377,7 +389,7 @@ func (r *runner) phaseTools() []tools.Tool {
 	if r.closing != "" {
 		return []tools.Tool{r.set.Delivery}
 	}
-	return r.set.Tools
+	return r.offered
 }
 
 // force names the tool_choice pin: the delivery tool once closing, else

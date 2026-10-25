@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite" // registers the pure-Go "sqlite" driver (D3)
@@ -40,7 +41,8 @@ const schema = `
 CREATE TABLE IF NOT EXISTS sessions (
 	uuid    TEXT PRIMARY KEY,
 	created INTEGER NOT NULL, -- unix milliseconds, mirrors the UUIDv7 timestamp
-	meta    TEXT NOT NULL     -- caller-supplied JSON, opaque to the store
+	meta    TEXT NOT NULL,    -- caller-supplied JSON, opaque to the store
+	parent_round_id TEXT      -- set on child sessions (spec 002, Q3): the spawning parent round's id
 );
 CREATE TABLE IF NOT EXISTS messages (
 	session TEXT NOT NULL REFERENCES sessions(uuid),
@@ -89,7 +91,37 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("open store %s: %w", path, err)
 	}
-	return &Store{db: db}, nil
+	s := &Store{db: db}
+	if err := s.migrate(context.Background()); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open store %s: %w", path, err)
+	}
+	return s, nil
+}
+
+// migrate brings a store written by an older build up to the current
+// schema, one idempotent step per change. SQLite has no ADD COLUMN IF NOT
+// EXISTS, so each step checks table_info first; the CREATE TABLE above
+// already carries the column for a fresh store.
+func (s *Store) migrate(ctx context.Context) error {
+	return s.addColumn(ctx, "sessions", "parent_round_id")
+}
+
+// addColumn adds one nullable column to an existing table, or does nothing
+// when a previous run already added it.
+func (s *Store) addColumn(ctx context.Context, table, column string) error {
+	var n int
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?`, table, column).Scan(&n); err != nil {
+		return fmt.Errorf("migrate %s.%s: %w", table, column, err)
+	}
+	if n > 0 {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT", table, column)); err != nil {
+		return fmt.Errorf("migrate %s.%s: %w", table, column, err)
+	}
+	return nil
 }
 
 // Close releases the database handle.
@@ -100,15 +132,35 @@ func (s *Store) Close() error { return s.db.Close() }
 // persist (§2.2). meta is opaque caller JSON stored with the row; nil
 // stores {}.
 func (s *Store) NewSession(ctx context.Context, meta json.RawMessage) (string, error) {
+	return s.newSession(ctx, "", meta)
+}
+
+// NewChildSession opens a fresh conversation linked to the round that
+// spawned it (spec 002, Q3): the child round is an ordinary session —
+// gapless seq, replay, export — whose row records the parent round's id.
+func (s *Store) NewChildSession(ctx context.Context, parentRound string, meta json.RawMessage) (string, error) {
+	if strings.TrimSpace(parentRound) == "" {
+		return "", fmt.Errorf("new child session: a parent round id is required")
+	}
+	return s.newSession(ctx, parentRound, meta)
+}
+
+// newSession inserts the sessions row; parentRound empty means an
+// ordinary session, stored as NULL.
+func (s *Store) newSession(ctx context.Context, parentRound string, meta json.RawMessage) (string, error) {
 	if len(meta) == 0 {
 		meta = json.RawMessage("{}")
 	} else if !json.Valid(meta) {
 		return "", fmt.Errorf("new session: meta must be valid JSON, got %s", meta)
 	}
+	var parent any
+	if parentRound != "" {
+		parent = parentRound
+	}
 	id := NewUUID()
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO sessions (uuid, created, meta) VALUES (?, ?, ?)`,
-		id, time.Now().UnixMilli(), string(meta))
+		`INSERT INTO sessions (uuid, created, meta, parent_round_id) VALUES (?, ?, ?, ?)`,
+		id, time.Now().UnixMilli(), string(meta), parent)
 	if err != nil {
 		return "", fmt.Errorf("new session: %w", err)
 	}

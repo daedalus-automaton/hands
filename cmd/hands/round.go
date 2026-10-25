@@ -16,6 +16,7 @@ import (
 	"github.com/daedalus-automaton/hands/internal/loop"
 	"github.com/daedalus-automaton/hands/internal/provider"
 	"github.com/daedalus-automaton/hands/internal/session"
+	"github.com/daedalus-automaton/hands/internal/subagents"
 	"github.com/daedalus-automaton/hands/internal/tools"
 	"github.com/daedalus-automaton/hands/protocol"
 )
@@ -64,12 +65,17 @@ func cmdRound(args []string, resume string) error {
 		Prompt:   prompt,
 		Delivery: cliDelivery(),
 	}
-	view := newViewer(format == jsonFormat)
-	term, err := loop.Run(ctx, p, store, set, req, loop.Knobs{
+	knobs := loop.Knobs{
 		WarnFrac:        cfg.Run.WarnFrac,
 		DefaultUSDCents: cfg.Run.BudgetUSDCents,
 		Imports:         cfg.Context.Import,
-	}, view.event)
+	}
+	extra, err := subagentExtras(p, store, knobs, worktree, req.RoundID)
+	if err != nil {
+		return err
+	}
+	view := newViewer(format == jsonFormat)
+	term, err := loop.Run(ctx, p, store, set, req, knobs, view.event, extra...)
 	if err != nil {
 		return err
 	}
@@ -154,4 +160,28 @@ func loadConfig() (config.Config, error) {
 		return config.Config{}, fmt.Errorf("%w (run `hands config init`, then fill in the provider)", err)
 	}
 	return cfg, nil
+}
+
+// subagentExtras is the CLI's composition-root wiring (spec 002, §6 step
+// 6): the roster registers here in Go — none ships built-in (Q1) — so the
+// extras carry the task tool only when a definition earns its place.
+func subagentExtras(p provider.Provider, store *session.Store, knobs loop.Knobs, worktree, roundID string) ([]tools.Tool, error) {
+	reg, err := subagents.NewRegistry()
+	if err != nil {
+		return nil, err
+	}
+	runner := &subagents.Runner{
+		Reg:       reg,
+		Provider:  p,
+		Store:     store,
+		Knobs:     knobs,
+		Worktree:  worktree,
+		Delivery:  cliDelivery(),
+		ReadRoots: hctx.SkillsDirs(worktree),
+	}
+	var extra []tools.Tool
+	if reg.Len() > 0 {
+		extra = append(extra, tools.NewTask(runner.TaskFunc(roundID), reg.Roster()))
+	}
+	return extra, nil
 }

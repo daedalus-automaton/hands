@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/daedalus-automaton/hands/internal/tools"
 	"github.com/daedalus-automaton/hands/protocol"
 )
 
@@ -77,14 +78,18 @@ func (r *runner) execute(call protocol.ToolCall) (string, *protocol.Event, error
 }
 
 // invoke calls the named tool from the phase's tool set — the closing
-// phase offers the delivery tool only (§2.5). An unknown name is
-// plain-language result text the model can correct (§2.3), never a
-// program error.
+// phase offers the delivery tool only (§2.5). A tool the round's allowlist
+// scoped out refuses from the closed vocabulary (spec 002, §6 step 5); an
+// unknown name is plain-language result text the model can correct (§2.3);
+// neither is ever a program error.
 func (r *runner) invoke(call protocol.ToolCall) string {
 	for _, t := range r.phaseTools() {
 		if name, _ := t.Def(); name == call.Name {
 			return t.Call(r.execCtx(), call.Args)
 		}
+	}
+	if r.set.Denies(call.Name) {
+		return tools.NotAllowed(call.Name)
 	}
 	return "error: unknown tool " + strconv.Quote(call.Name) + " — use one of the tools offered this turn"
 }

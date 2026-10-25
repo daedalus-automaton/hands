@@ -32,6 +32,8 @@ type Set struct {
 	Tools    []Tool
 	Notebook *Notebook
 	Delivery *Delivery
+
+	denied map[string]bool // names Allow scoped out; they refuse instead of reading as unknown
 }
 
 // New builds the standard tool set for a worktree. Worktree resolution
@@ -64,6 +66,48 @@ func New(worktree string, delivery protocol.DeliverySpec, readRoots ...string) (
 		Notebook: nb,
 		Delivery: del,
 	}, nil
+}
+
+// Allow scopes the set to the named tools (spec 002, §6 step 5): the
+// offered tools become exactly the named ones, and a call to any other
+// tool this set knows refuses as not-allowed instead of reading as
+// unknown. The delivery tool is never scoped out — a scoped round still
+// closes (§2.5). An empty allowlist leaves the set untouched.
+func (s *Set) Allow(names ...string) {
+	if len(names) == 0 {
+		return
+	}
+	allow := make(map[string]bool, len(names)+1)
+	for _, n := range names {
+		allow[n] = true
+	}
+	if s.Delivery != nil {
+		if name, _ := s.Delivery.Def(); name != "" {
+			allow[name] = true
+		}
+	}
+	var offered []Tool
+	denied := map[string]bool{}
+	for _, t := range s.Tools {
+		name, _ := t.Def()
+		if allow[name] {
+			offered = append(offered, t)
+		} else {
+			denied[name] = true
+		}
+	}
+	s.Tools = offered
+	s.denied = denied
+}
+
+// Denies reports whether Allow scoped name out of the set.
+func (s *Set) Denies(name string) bool { return s.denied[name] }
+
+// NotAllowed is the model-facing result text for a call to a tool the
+// round's allowlist scoped out: the closed refusal vocabulary, so refusal
+// coverage stays mechanically auditable (§2.3).
+func NotAllowed(name string) string {
+	return toolText(refuse(RefuseNotAllowed, "", "tool %q is not in this round's tool set — use one of the tools offered this turn", name))
 }
 
 // decodeArgs unmarshals call arguments into a typed args struct; empty

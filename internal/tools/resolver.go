@@ -29,6 +29,7 @@ const (
 	RefuseOversized  RefusalKind = "oversized"      // the content exceeds a declared cap
 	RefuseNonRegular RefusalKind = "non-regular"    // the target is not a regular file
 	RefuseUnreadable RefusalKind = "unreadable"     // the content could not be accessed (stat/open/permission failed)
+	RefuseNotAllowed RefusalKind = "not-allowed"    // the tool exists but this round's allowlist scopes it out (spec 002, §6 step 5)
 )
 
 // Refusal is the typed form of a tool refusal. It never reaches the harness
