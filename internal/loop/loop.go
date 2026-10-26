@@ -31,9 +31,16 @@ const (
 	closingTimeout = 60 * time.Second
 
 	// streamSilence is the liveness interval (§2.8): a round emitting
-	// nothing past it is declared stuck. ponytail: a fixed policy until a
-	// knob is actually needed — no config surface asks for one yet.
-	streamSilence = 2 * time.Minute
+	// nothing past it is declared stuck. A dead stream and a slow prefill
+	// are indistinguishable at this boundary, so the value is a policy for
+	// their union: it clears the serving profile's documented healthy TTFT
+	// (prefill-bound rounds run 15+ min before the first event) and sits
+	// above the wire's default per-read idle ceiling (10m), so byte-dead
+	// silence dies retriable at the wire — the class the same outage's 502
+	// face gets — and stuck keeps only true event-silence. ponytail: a
+	// fixed policy until a knob is actually needed — no config surface
+	// asks for one yet.
+	streamSilence = 20 * time.Minute
 
 	// streamAttempts bounds the loop's own retries of a mid-stream
 	// retriable failure (§3.4): only before any tool of the turn ran,

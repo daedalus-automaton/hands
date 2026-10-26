@@ -1,0 +1,97 @@
+package loop
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/daedalus-automaton/hands/internal/config"
+	"github.com/daedalus-automaton/hands/internal/provider"
+	"github.com/daedalus-automaton/hands/protocol"
+)
+
+// The stream-silence liveness contract (§2.8) as streamSilence pins it:
+// byte-dead silence dies retriable at the wire — the class the same
+// outage's 502 face gets — and stuck keeps only true event-silence
+// (backlog/bugs/silence-class-vs-timeout-ms-coupling.md).
+
+// A byte-dead stream — 200 + SSE headers, then zero body bytes — trips the
+// wire's per-read idle ceiling first, so the round lands class retriable
+// after the loop's bounded re-sends, never stuck. With streamSilence above
+// the wire's default idle, the wire owns byte-dead silence; this is the
+// default-config face of the silence-class coupling. The wire's clock is
+// shrunk via timeout_ms; the loop's is the pinned 20m policy, unreachable
+// in suite time either way.
+func TestRunByteDeadStreamDiesRetriableAtTheWire(t *testing.T) {
+	var reqs int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&reqs, 1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done() // byte-dead from here; the idle trip closes the connection
+	}))
+	defer srv.Close()
+
+	p, err := provider.New(config.Provider{Type: "anthropic", Model: "m-test", URL: srv.URL, ContextTokens: 10000, TimeoutMS: 250}, nil)
+	if err != nil {
+		t.Fatalf("provider: %v", err)
+	}
+	h := newHarness(t)
+	req := testRequest(h.worktree, "work")
+	res := runRound(h, nil, p, req, Knobs{})
+
+	assertStream(t, res, req.RoundID)
+	term := terminalOf(t, res)
+	if term.Kind != protocol.EventFailed {
+		t.Fatalf("terminal %s, want failed", term.Kind)
+	}
+	payload := failedPayload(t, term)
+	if payload.Class != protocol.ClassRetriable {
+		t.Fatalf("failure class %q, want retriable — byte-dead silence is the wire's retriable face, not stuck", payload.Class)
+	}
+	if got := atomic.LoadInt64(&reqs); got != streamAttempts {
+		t.Errorf("wire saw %d requests, want %d — the loop re-sends byte-dead silence instead of declaring it stuck", got, streamAttempts)
+	}
+}
+
+// The policy the constant encodes, pinned at suite speed: streamSilence
+// must sit above the wire's default per-read idle ceiling (provider's
+// zero-config request clock, 10m) — the ordering that keeps byte-dead
+// silence on the wire's retriable face and the failure class describing
+// the fault, not the config. It also clears the serving profile's healthy
+// TTFT band (15+ min prefills), the rationale for how far above.
+func TestStreamSilenceSitsAboveTheWireIdleCeiling(t *testing.T) {
+	const wireIdleDefault = 10 * time.Minute
+	if streamSilence <= wireIdleDefault {
+		t.Fatalf("streamSilence %s sits at or below the wire's default idle ceiling %s: byte-dead silence lands class stuck before the wire's retriable backstop can trip", streamSilence, wireIdleDefault)
+	}
+}
+
+// When the watchdog does fire — true event-silence past the interval — the
+// round's declared death names the class and the interval, and wraps
+// ErrTerminal. Driven through failErr directly: the watchdog's real clock
+// is the pinned 20m policy, far past suite time.
+func TestStuckDeathDeclaresClassAndInterval(t *testing.T) {
+	var events []protocol.Event
+	r := &runner{req: protocol.Request{RoundID: "round-1"}, emit: func(ev protocol.Event) { events = append(events, ev) }}
+	_, err := r.failErr(errStuck)
+
+	if len(events) != 1 || events[0].Kind != protocol.EventFailed {
+		t.Fatalf("stuck death emitted %v, want exactly one failed event", kinds(events))
+	}
+	payload := failedPayload(t, events[0])
+	if payload.Class != protocol.ClassStuck {
+		t.Fatalf("failure class %q, want stuck", payload.Class)
+	}
+	if !strings.Contains(payload.Reason, "no stream activity for") || !strings.Contains(payload.Reason, streamSilence.String()) {
+		t.Errorf("failure reason %q does not declare the silence interval", payload.Reason)
+	}
+	if err == nil || !errors.Is(err, protocol.ErrTerminal) {
+		t.Errorf("error %v does not carry the terminal wrap", err)
+	}
+}
