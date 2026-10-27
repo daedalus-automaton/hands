@@ -149,6 +149,9 @@ func (r *runner) absorb(ev provider.WireEvent, text *strings.Builder, calls *[]p
 		*usage = &u
 	case provider.WireFail:
 		return ev.Err
+	case provider.WireAlive:
+		// Keep-alive liveness (§2.8): nothing to fold — the receive in
+		// once()'s select is itself what re-arms the stream-silence clock.
 	}
 	return nil
 }

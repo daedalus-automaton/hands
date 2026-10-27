@@ -266,7 +266,7 @@ func (o *openaiWire) stream(ctx context.Context, body io.ReadCloser, out chan<- 
 	defer close(out)
 	defer body.Close()
 	st := &openaiStream{out: out, done: ctx.Done(), model: o.cfg.Model, prices: o.prices, calls: map[int]*openaiCallAcc{}}
-	err := scanSSE(body, st.event)
+	err := scanSSE(body, st.alive, st.event)
 	if err != nil && !errors.Is(err, errSSEStop) {
 		if ctx.Err() == nil {
 			out <- WireEvent{Kind: WireFail, Err: streamErr(err)}
@@ -308,8 +308,16 @@ func (s *openaiStream) emit(ev WireEvent) bool {
 	}
 }
 
-// event handles one SSE chunk. Tolerant (§2.1): malformed JSON is
-// skipped — a deviant provider degrades the round, never crashes it.
+// alive reports wire liveness the face carries no payload for: an SSE
+// keep-alive comment or a non-JSON data line. Reaching the loop, it
+// resets the stream-silence clock (§2.8) without touching the turn.
+func (s *openaiStream) alive() {
+	s.emit(WireEvent{Kind: WireAlive})
+}
+
+// event handles one SSE chunk. Tolerant (§2.1): a non-JSON data line
+// drops as wire liveness (§2.8) — a deviant provider degrades the round,
+// never crashes it.
 func (s *openaiStream) event(name, data string) error {
 	if data == "[DONE]" {
 		s.finish()
@@ -317,6 +325,7 @@ func (s *openaiStream) event(name, data string) error {
 	}
 	var ch openaiChunk
 	if err := json.Unmarshal([]byte(data), &ch); err != nil {
+		s.alive()
 		return nil
 	}
 	if ch.Error != nil {

@@ -34,6 +34,7 @@ type fakeTurn struct {
 	Usage *provider.Usage
 	Fail  error // returned by Stream before any channel exists
 	Block bool  // the stream emits nothing and closes only on ctx done
+	Alive int   // keep-alive liveness events dripped before the turn's payload
 }
 
 // streamCall records one Stream invocation's observable inputs.
@@ -92,6 +93,9 @@ func (f *fakeProvider) Stream(ctx context.Context, conv []protocol.Message, ts [
 			close(ch)
 		}()
 		return ch, nil
+	}
+	for i := 0; i < turn.Alive; i++ {
+		ch <- provider.WireEvent{Kind: provider.WireAlive}
 	}
 	if turn.Text != "" {
 		ch <- provider.WireEvent{Kind: provider.WireText, Text: turn.Text}

@@ -29,9 +29,10 @@ func sseEvent(name, data string) string {
 
 func TestScanSSE(t *testing.T) {
 	tests := []struct {
-		name string
-		in   string
-		want []sseWanted
+		name      string
+		in        string
+		want      []sseWanted
+		wantAlive int
 	}{
 		{
 			name: "named events in order",
@@ -49,9 +50,16 @@ func TestScanSSE(t *testing.T) {
 			want: []sseWanted{{"e", "first\nsecond"}},
 		},
 		{
-			name: "comments skipped",
-			in:   ": keepalive\nevent: e\ndata: x\n\n",
-			want: []sseWanted{{"e", "x"}},
+			name:      "comments skipped",
+			in:        ": keepalive\nevent: e\ndata: x\n\n",
+			want:      []sseWanted{{"e", "x"}},
+			wantAlive: 1,
+		},
+		{
+			name:      "every comment fires alive",
+			in:        ": a\n: b\nevent: e\ndata: x\n\n",
+			want:      []sseWanted{{"e", "x"}},
+			wantAlive: 2,
 		},
 		{
 			name: "CRLF line endings",
@@ -77,12 +85,16 @@ func TestScanSSE(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var got []sseWanted
-			err := scanSSE(strings.NewReader(tt.in), func(event, data string) error {
+			alive := 0
+			err := scanSSE(strings.NewReader(tt.in), func() { alive++ }, func(event, data string) error {
 				got = append(got, sseWanted{event, data})
 				return nil
 			})
 			if err != nil {
 				t.Fatalf("scanSSE: %v", err)
+			}
+			if alive != tt.wantAlive {
+				t.Errorf("scanSSE fired alive %d times, want %d", alive, tt.wantAlive)
 			}
 			if len(got) != len(tt.want) {
 				t.Fatalf("scanSSE dispatched %d events (%v), want %d", len(got), got, len(tt.want))
@@ -102,7 +114,7 @@ type sseWanted struct {
 
 func TestScanSSEHandlerErrorPropagates(t *testing.T) {
 	sentinel := errors.New("stop here")
-	err := scanSSE(strings.NewReader(sseEvent("a", "1")+sseEvent("b", "2")), func(event, data string) error {
+	err := scanSSE(strings.NewReader(sseEvent("a", "1")+sseEvent("b", "2")), nil, func(event, data string) error {
 		if event == "b" {
 			return sentinel
 		}
@@ -110,6 +122,23 @@ func TestScanSSEHandlerErrorPropagates(t *testing.T) {
 	})
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("scanSSE: handler error not returned as-is: %v", err)
+	}
+}
+
+// A nil alive callback stays legal in the presence of comments: the
+// comments are skipped as before, no liveness is reported, and events
+// still dispatch (§2.8).
+func TestScanSSENilAliveIgnoresComments(t *testing.T) {
+	var got []sseWanted
+	err := scanSSE(strings.NewReader(": keepalive\nevent: e\ndata: x\n\n"), nil, func(event, data string) error {
+		got = append(got, sseWanted{event, data})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scanSSE: %v", err)
+	}
+	if len(got) != 1 || got[0] != (sseWanted{"e", "x"}) {
+		t.Errorf("scanSSE dispatched %v, want one e/x event", got)
 	}
 }
 

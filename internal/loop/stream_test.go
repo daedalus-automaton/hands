@@ -95,3 +95,26 @@ func TestStuckDeathDeclaresClassAndInterval(t *testing.T) {
 		t.Errorf("error %v does not carry the terminal wrap", err)
 	}
 }
+
+// A byte-alive stream must not just survive — its liveness must reach the
+// loop at all: keep-alives ride the channel as WireAlive, fold to nothing
+// in absorb, and the round completes. The watchdog reset itself is
+// structural — once() re-arms its timer on every channel receive — so the
+// suite-speed proof is liveness-only traffic flowing through the select
+// without disturbing the turn
+// (backlog/bugs/silence-watchdog-blind-to-keepalives.md).
+func TestRunKeepaliveStreamCompletes(t *testing.T) {
+	p := newFakeProvider(0, 0, fakeTurn{Alive: 3, Calls: []protocol.ToolCall{deliverCall("c1", `{"summary":"done"}`)}})
+	h := newHarness(t)
+	req := testRequest(h.worktree, "work")
+	res := runRound(h, nil, p, req, Knobs{})
+
+	assertStream(t, res, req.RoundID)
+	// Keep-alives leave no caller-facing trace: the event stream is the
+	// ordinary shape of a single-call delivering round.
+	wantKinds(t, res, "started", "tool_call", "tool_result", "delivered")
+	term := terminalOf(t, res)
+	if term.Kind != protocol.EventDelivered {
+		t.Fatalf("terminal %s, want delivered — keep-alives must ride the stream without disturbing the turn", term.Kind)
+	}
+}

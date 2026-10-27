@@ -34,7 +34,7 @@ type Tool struct {
 
 // WireEventKind enumerates the one internal event vocabulary both wires
 // stream into (§2.1): text delta, thinking block, complete tool call,
-// per-request usage, typed failure.
+// per-request usage, typed failure, wire liveness.
 type WireEventKind int
 
 const (
@@ -43,6 +43,7 @@ const (
 	WireToolCall                      // Call: a complete call — arguments accumulated across chunks
 	WireUsage                         // Usage: the request's final token totals
 	WireFail                          // Err: a typed failure; the stream closes right after
+	WireAlive                         // no payload: the stream is byte-alive — a keep-alive comment or a line the face drops; receiving it resets the loop's stream-silence clock (§2.8)
 )
 
 // WireEvent is one fact of a streaming completion; the fields beyond Kind

@@ -340,8 +340,9 @@ func TestAnthropicKnobs(t *testing.T) {
 
 // The happy stream: every event kind in wire order, shard accumulation
 // hidden from the caller, usage last, channel closed. Deviations in the
-// body — a malformed line, an unknown event, a signature delta — degrade
-// silently (§2.1).
+// body degrade (§2.1): a malformed bare line is ignored, an unknown event
+// (ping) surfaces as wire liveness (§2.8), a signature delta carries
+// nothing hands streams.
 func TestAnthropicStreamHappyPath(t *testing.T) {
 	body := sseEvent("message_start", `{"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}}`) +
 		sseEvent("ping", `{"type":"ping"}`) +
@@ -379,6 +380,7 @@ func TestAnthropicStreamHappyPath(t *testing.T) {
 	evs := collect(t, ch)
 
 	want := []WireEvent{
+		{Kind: WireAlive}, // the ping: an unknown event name is liveness, not silence
 		{Kind: WireThinking, Text: "hmm"},
 		{Kind: WireText, Text: "Hel"},
 		{Kind: WireText, Text: "lo"},
@@ -424,6 +426,46 @@ func TestAnthropicStreamTruncated(t *testing.T) {
 	}
 }
 
+// Keep-alives are wire liveness, not silence (§2.8): SSE comments, ping
+// events, and unparseable payloads all reach the loop as WireAlive, so the
+// stream-silence watchdog resets on a byte-alive stream instead of killing
+// it as stuck — the live-probe shape of
+// backlog/bugs/silence-watchdog-blind-to-keepalives.md at suite speed.
+func TestAnthropicStreamSurfacesKeepalives(t *testing.T) {
+	body := ": keep-alive\n\n" +
+		sseEvent("ping", `{"type":"ping"}`) +
+		sseEvent("ping", "") + // an event with no data: an unparseable payload
+		": keep-alive\n\n" +
+		sseEvent("message_stop", `{}`)
+
+	p, err := New(anthropicCfg(nil), nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, body)
+	}))
+	defer srv.Close()
+	setURL(t, p, srv.URL)
+
+	ch, err := p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	evs := collect(t, ch)
+	want := []WireEvent{
+		{Kind: WireAlive},
+		{Kind: WireAlive}, // ping with a payload: an unknown event name
+		{Kind: WireAlive}, // ping without a payload: an unparseable one
+		{Kind: WireAlive},
+		{Kind: WireUsage, Usage: Usage{CostSource: CostTokensOnly}},
+	}
+	if !reflect.DeepEqual(evs, want) {
+		t.Errorf("events:\n got %+v\nwant %+v", evs, want)
+	}
+}
+
 // The wire's own error event surfaces as one typed WireFail; class decided
 // on the error type, never the message (§2.1).
 func TestAnthropicStreamErrorEvent(t *testing.T) {
@@ -458,6 +500,35 @@ func TestAnthropicStreamErrorEvent(t *testing.T) {
 	var we *WireError
 	if !errors.As(evs[1].Err, &we) || we.Kind != "overloaded_error" || we.Msg != "try later" {
 		t.Fatalf("error detail: %#v, want kind overloaded_error with the provider message", evs[1].Err)
+	}
+}
+
+// An error event with no error object is a dropped shape: it degrades to
+// wire liveness (§2.8) instead of failing the round — the stream carries
+// on to its message_stop (§2.1).
+func TestAnthropicStreamEmptyErrorEventIsLiveness(t *testing.T) {
+	p, err := New(anthropicCfg(nil), nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sseEvent("error", `{}`)+sseEvent("message_stop", `{}`))
+	}))
+	defer srv.Close()
+	setURL(t, p, srv.URL)
+
+	ch, err := p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	evs := collect(t, ch)
+	want := []WireEvent{
+		{Kind: WireAlive},
+		{Kind: WireUsage, Usage: Usage{CostSource: CostTokensOnly}},
+	}
+	if !reflect.DeepEqual(evs, want) {
+		t.Errorf("events:\n got %+v\nwant %+v", evs, want)
 	}
 }
 

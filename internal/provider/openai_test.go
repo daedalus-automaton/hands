@@ -324,6 +324,36 @@ func TestOpenAIStreamHappyPath(t *testing.T) {
 	}
 }
 
+// Keep-alives are wire liveness, not silence (§2.8): SSE comments and
+// non-JSON data lines reach the loop as WireAlive, so the stream-silence
+// watchdog resets on a byte-alive stream instead of killing it as stuck —
+// the live probe's fake server (": keep-alive" every few seconds) at suite
+// speed, backlog/bugs/silence-watchdog-blind-to-keepalives.md.
+func TestOpenAIStreamSurfacesKeepalives(t *testing.T) {
+	body := ": keep-alive\n\n" +
+		": keep-alive\n\n" +
+		"data: { not json }\n\n" +
+		"data: [DONE]\n\n"
+
+	p, srv := startOpenAI(t, body)
+	defer srv.Close()
+	setURL(t, p, srv.URL)
+
+	ch, err := p.Stream(context.Background(), []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
+	}
+	evs := collect(t, ch)
+	want := []WireEvent{
+		{Kind: WireAlive},
+		{Kind: WireAlive},
+		{Kind: WireAlive}, // the non-JSON data line: dropped (§2.1), alive (§2.8)
+	}
+	if !reflect.DeepEqual(evs, want) {
+		t.Errorf("events:\n got %+v\nwant %+v", evs, want)
+	}
+}
+
 // Many compatible providers omit the [DONE] sentinel: a stream that ends
 // without it still finishes — calls and usage emitted, channel closed.
 func TestOpenAIStreamWithoutDoneSentinel(t *testing.T) {

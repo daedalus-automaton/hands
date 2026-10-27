@@ -255,7 +255,7 @@ func (a *anthropicWire) stream(ctx context.Context, body io.ReadCloser, out chan
 	defer close(out)
 	defer body.Close()
 	st := newAnthropicStream(out, ctx.Done(), a.cfg.Model, a.prices)
-	err := scanSSE(body, st.event)
+	err := scanSSE(body, st.alive, st.event)
 	if err != nil && !errors.Is(err, errSSEStop) {
 		if ctx.Err() == nil {
 			out <- WireEvent{Kind: WireFail, Err: streamErr(err)}
@@ -305,12 +305,22 @@ func (s *anthropicStream) emit(ev WireEvent) bool {
 	}
 }
 
-// event handles one SSE event. Tolerant (§2.1): malformed JSON is
-// skipped, unknown event names ignored — a deviant provider degrades the
-// round, never crashes it.
+// alive reports wire liveness the face carries no payload for: an SSE
+// keep-alive comment, or a line it drops (an unknown event name — the
+// real wire's ping among them — or an unparseable payload). Reaching the
+// loop, it resets the stream-silence clock (§2.8) without touching the
+// turn.
+func (s *anthropicStream) alive() {
+	s.emit(WireEvent{Kind: WireAlive})
+}
+
+// event handles one SSE event. Tolerant (§2.1): malformed JSON and
+// unknown event names drop as wire liveness (§2.8) — a deviant provider
+// degrades the round, never crashes it.
 func (s *anthropicStream) event(name, data string) error {
 	var ev anthropicSSE
 	if err := json.Unmarshal([]byte(data), &ev); err != nil {
+		s.alive()
 		return nil
 	}
 	switch name {
@@ -342,10 +352,14 @@ func (s *anthropicStream) terminal(name string, ev *anthropicSSE) error {
 		return s.finish()
 	case "error":
 		if ev.Error == nil {
+			s.alive() // a dropped error shape is still wire liveness (§2.8)
 			return nil
 		}
 		return wireErr(classifyAnthropic(0, ev.Error.Type), 0, ev.Error.Type, ev.Error.Message)
 	}
+	// Any other name is an event this face drops — still wire liveness
+	// (§2.8), so a byte-alive stream never reads as silence.
+	s.alive()
 	return nil
 }
 

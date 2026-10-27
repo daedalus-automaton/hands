@@ -88,16 +88,17 @@ func (c *capReader) Read(p []byte) (int, error) {
 
 // scanSSE reads an SSE stream, calling handle per complete event with the
 // event name ("" when the sender omitted it) and the data payload, with
-// multiple data lines joined by newline. Tolerant by design: comments are
-// skipped, CRLF accepted, unknown fields ignored, and a final event
-// without a trailing blank line still dispatches. A handler error ends
-// the scan and is returned as-is.
-func scanSSE(r io.Reader, handle func(event, data string) error) error {
+// multiple data lines joined by newline. alive fires per comment line —
+// keep-alive bytes that dispatch no event (§2.8); nil ignores them.
+// Tolerant by design: CRLF accepted, unknown fields ignored, and a final
+// event without a trailing blank line still dispatches. A handler error
+// ends the scan and is returned as-is.
+func scanSSE(r io.Reader, alive func(), handle func(event, data string) error) error {
 	sc := bufio.NewScanner(&capReader{r: r, n: MaxResponseBytes})
 	sc.Buffer(make([]byte, 0, 64<<10), maxSSELine)
 	var st sseState
 	for sc.Scan() {
-		if err := st.line(strings.TrimSuffix(sc.Text(), "\r"), handle); err != nil {
+		if err := st.line(strings.TrimSuffix(sc.Text(), "\r"), alive, handle); err != nil {
 			return err
 		}
 	}
@@ -115,12 +116,14 @@ type sseState struct {
 
 // line folds one physical line into the state, dispatching on the blank
 // lines that end an SSE event.
-func (s *sseState) line(line string, handle func(event, data string) error) error {
+func (s *sseState) line(line string, alive func(), handle func(event, data string) error) error {
 	switch {
 	case line == "":
 		return s.dispatch(handle)
 	case strings.HasPrefix(line, ":"):
-		// comment
+		if alive != nil {
+			alive() // a keep-alive comment: wire liveness, no event (§2.8)
+		}
 	case strings.HasPrefix(line, "event:"):
 		s.event = strings.TrimSpace(line[len("event:"):])
 	case strings.HasPrefix(line, "data:"):
