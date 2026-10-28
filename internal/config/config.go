@@ -32,18 +32,22 @@ type Config struct {
 // both wires; the per-wire-knob rule — a knob that only makes sense on one
 // wire is a load error when set on the other — is enforced by strict
 // decoding: any field outside this struct is rejected as unknown, so a
-// one-wire knob, a typo, or a pruned block never loads silently. When the
-// provider phase adds a genuinely one-wire knob, it joins via per-wire
-// structs keyed on Type, not by loosening this.
+// one-wire knob, a typo, or a pruned block never loads silently. The
+// three thinking fields below are the ruled exception, carried flat on the
+// provider (§4 per-format thinking values) with the one-wire rule upheld
+// at provider.New: set on the anthropic face, they refuse to build a wire.
 type Provider struct {
-	Type            string `yaml:"type"` // anthropic | openai — required, no silent default
-	URL             string `yaml:"url"`
-	Key             string `yaml:"key"`
-	Model           string `yaml:"model"`
-	TimeoutMS       int64  `yaml:"timeout_ms"`
-	ContextTokens   int64  `yaml:"context_tokens"` // sizing knob for window preflight
-	MaxOutputTokens int64  `yaml:"max_output_tokens"`
-	Thinking        string `yaml:"thinking"` // on | off | "" (provider default); mapped per wire
+	Type               string         `yaml:"type"` // anthropic | openai — required, no silent default
+	URL                string         `yaml:"url"`
+	Key                string         `yaml:"key"`
+	Model              string         `yaml:"model"`
+	TimeoutMS          int64          `yaml:"timeout_ms"`     // per-read body idle; unset = unlimited
+	ContextTokens      int64          `yaml:"context_tokens"` // sizing knob for window preflight
+	MaxOutputTokens    int64          `yaml:"max_output_tokens"`
+	Thinking           string         `yaml:"thinking"`             // on | off | "" (provider default); mapped per wire
+	ReasoningEffort    string         `yaml:"reasoning_effort"`     // openai face: the effort dial; "" = the thinking derivation
+	EnableThinking     *bool          `yaml:"enable_thinking"`      // openai face: top-level qwen-stack toggle; unset omits the field
+	ChatTemplateKwargs map[string]any `yaml:"chat_template_kwargs"` // openai face: vLLM extra-body map, merged verbatim
 }
 
 // Context is the pre-fill scope that is configurable (§2.9, D6): only the
@@ -53,11 +57,10 @@ type Context struct {
 	Import []string `yaml:"import"` // CLI names whose global context embeds read-only
 }
 
-// Run carries round defaults (§2.5). Zero BudgetUSDCents means the
-// per-round request value decides.
+// Run carries round defaults (§2.5). There are no budget caps in config:
+// the request's MaxTokens is the only cap, opt-in.
 type Run struct {
-	BudgetUSDCents int64   `yaml:"budget_usd_cents"`
-	WarnFrac       float64 `yaml:"warn_frac"` // budget warning threshold into the loop; 0 = DefaultWarnFrac
+	WarnFrac float64 `yaml:"warn_frac"` // budget warning threshold into the loop; 0 = DefaultWarnFrac
 }
 
 // DefaultPath is the config file's fixed home (§4).

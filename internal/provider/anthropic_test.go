@@ -340,9 +340,10 @@ func TestAnthropicKnobs(t *testing.T) {
 
 // The happy stream: every event kind in wire order, shard accumulation
 // hidden from the caller, usage last, channel closed. Deviations in the
-// body degrade (§2.1): a malformed bare line is ignored, an unknown event
-// (ping) surfaces as wire liveness (§2.8), a signature delta carries
-// nothing hands streams.
+// body degrade (§2.1): a malformed bare line is ignored, and every parsed
+// event that dispatches nothing hands streams — the ping, a
+// signature_delta, block bookkeeping, the usage-carrying bookends — rides
+// as wire liveness (§2.8), the shape a slow prefill drips.
 func TestAnthropicStreamHappyPath(t *testing.T) {
 	body := sseEvent("message_start", `{"message":{"usage":{"input_tokens":10,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}}`) +
 		sseEvent("ping", `{"type":"ping"}`) +
@@ -380,11 +381,21 @@ func TestAnthropicStreamHappyPath(t *testing.T) {
 	evs := collect(t, ch)
 
 	want := []WireEvent{
-		{Kind: WireAlive}, // the ping: an unknown event name is liveness, not silence
+		{Kind: WireAlive}, // message_start: its usage is stored, nothing streamed
+		{Kind: WireAlive}, // the ping: an unknown event name
+		{Kind: WireAlive}, // content_block_start (thinking): bookkeeping, nothing streamed
 		{Kind: WireThinking, Text: "hmm"},
+		{Kind: WireAlive}, // signature_delta: nothing hands streams
+		{Kind: WireAlive}, // content_block_stop (thinking)
+		{Kind: WireAlive}, // content_block_start (text)
 		{Kind: WireText, Text: "Hel"},
 		{Kind: WireText, Text: "lo"},
+		{Kind: WireAlive}, // content_block_stop (text)
+		{Kind: WireAlive}, // content_block_start (tool_use)
+		{Kind: WireAlive}, // input_json_delta shards: they accumulate (§3.4)
+		{Kind: WireAlive},
 		{Kind: WireToolCall, Call: protocol.ToolCall{ID: "tu_1", Name: "deliver", Args: json.RawMessage(`{"a":1,"b":2}`)}},
+		{Kind: WireAlive}, // message_delta: its usage is cumulative, stored for the finish
 		{Kind: WireUsage, Usage: Usage{InputTokens: 11, OutputTokens: 25, CacheReadTokens: 2, CacheWriteTokens: 3, CostSource: CostTokensOnly}},
 	}
 	if len(evs) != len(want) {
@@ -416,12 +427,14 @@ func TestAnthropicStreamTruncated(t *testing.T) {
 		t.Fatalf("Stream: %v", err)
 	}
 	evs := collect(t, ch)
-	if len(evs) != 1 || evs[0].Kind != WireFail {
-		t.Fatalf("got %+v, want exactly one WireFail", evs)
+	// The block-start bookkeeping rides as liveness (§2.8) before the
+	// truncation surfaces.
+	if len(evs) != 2 || evs[0].Kind != WireAlive || evs[1].Kind != WireFail {
+		t.Fatalf("got %+v, want the block-start liveness then one WireFail", evs)
 	}
-	assertClass(t, evs[0].Err, protocol.ErrRetriable)
+	assertClass(t, evs[1].Err, protocol.ErrRetriable)
 	var we *WireError
-	if !errors.As(evs[0].Err, &we) || we.Kind != "truncated" {
+	if !errors.As(evs[1].Err, &we) || we.Kind != "truncated" {
 		t.Fatalf("kind: %v, want truncated", evs[0].Err)
 	}
 }
@@ -487,18 +500,23 @@ func TestAnthropicStreamErrorEvent(t *testing.T) {
 		t.Fatalf("Stream: %v", err)
 	}
 	evs := collect(t, ch)
-	if len(evs) != 2 {
-		t.Fatalf("got %+v, want the text delta then WireFail", evs)
+	// The block-start bookkeeping rides as liveness (§2.8) ahead of the
+	// partial text and the failure.
+	if len(evs) != 3 {
+		t.Fatalf("got %+v, want the block-start liveness, the text delta, then WireFail", evs)
 	}
-	if evs[0].Kind != WireText || evs[0].Text != "partial" {
-		t.Errorf("event 0: %+v, want text delta", evs[0])
+	if evs[0].Kind != WireAlive {
+		t.Errorf("event 0: %+v, want the block-start liveness", evs[0])
 	}
-	if evs[1].Kind != WireFail {
-		t.Fatalf("event 1 kind: %+v, want WireFail", evs[1])
+	if evs[1].Kind != WireText || evs[1].Text != "partial" {
+		t.Errorf("event 1: %+v, want text delta", evs[1])
 	}
-	assertClass(t, evs[1].Err, protocol.ErrRetriable)
+	if evs[2].Kind != WireFail {
+		t.Fatalf("event 2 kind: %+v, want WireFail", evs[2])
+	}
+	assertClass(t, evs[2].Err, protocol.ErrRetriable)
 	var we *WireError
-	if !errors.As(evs[1].Err, &we) || we.Kind != "overloaded_error" || we.Msg != "try later" {
+	if !errors.As(evs[2].Err, &we) || we.Kind != "overloaded_error" || we.Msg != "try later" {
 		t.Fatalf("error detail: %#v, want kind overloaded_error with the provider message", evs[1].Err)
 	}
 }
@@ -562,6 +580,7 @@ func TestAnthropicStreamWholeToolInput(t *testing.T) {
 			call = &evs[i]
 		case WireUsage:
 			usage = &evs[i]
+		case WireAlive: // block bookkeeping rides as liveness (§2.8)
 		default:
 			t.Errorf("unexpected event %+v", evs[i])
 		}
@@ -603,8 +622,15 @@ func TestAnthropicStreamCanceledQuietly(t *testing.T) {
 		t.Fatalf("Stream: %v", err)
 	}
 	ev := <-ch
+	// The block-start bookkeeping rides as liveness (§2.8) ahead of the
+	// text delta; cancel only after the delta so the quiet close is
+	// observed mid-stream.
+	if ev.Kind != WireAlive {
+		t.Fatalf("first event %+v, want the block-start liveness", ev)
+	}
+	ev = <-ch
 	if ev.Kind != WireText || ev.Text != "first" {
-		t.Fatalf("first event %+v, want the text delta", ev)
+		t.Fatalf("first content event %+v, want the text delta", ev)
 	}
 	cancel()
 	for ev := range ch {

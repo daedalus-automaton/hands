@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/daedalus-automaton/hands/protocol"
 )
@@ -136,7 +135,7 @@ func TestRequestJSONRoundTrip(t *testing.T) {
 		Prompt:   "fix the flaky test",
 		System:   []string{"be terse", "cite lines"},
 		Delivery: protocol.DeliverySpec{Name: "deliver", Schema: json.RawMessage(`{"type":"object"}`)},
-		Budget:   protocol.BudgetSpec{USDCents: 150, MaxTokens: 100000, MaxCalls: 40, Wall: 5 * time.Minute},
+		Budget:   protocol.BudgetSpec{MaxTokens: 100000},
 	}
 	data, err := json.Marshal(in)
 	if err != nil {
@@ -148,6 +147,18 @@ func TestRequestJSONRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(in, out) {
 		t.Errorf("request round-trip changed it:\n in: %+v\nout: %+v", in, out)
+	}
+}
+
+// BudgetSpec's wire shape is exactly the one opt-in cap: max_tokens, and
+// nothing else — no USD, call, or wall brakes survive on the wire (R11).
+func TestBudgetJSONShape(t *testing.T) {
+	data, err := json.Marshal(protocol.BudgetSpec{MaxTokens: 250000})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if got, want := string(data), `{"max_tokens":250000}`; got != want {
+		t.Errorf("budget JSON:\n got %s\nwant %s", got, want)
 	}
 }
 

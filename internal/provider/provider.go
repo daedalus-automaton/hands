@@ -101,6 +101,15 @@ const (
 	maxAttempts = 4
 	backoffBase = 500 * time.Millisecond
 	waitCeiling = 30 * time.Second
+
+	// headerTimeout bounds one attempt's connect, request write, and
+	// header wait — the phases where "dead" is the only explanation and
+	// no token is being waited on. The body read is the token wait: it
+	// goes unlimited when timeout_ms is unset (R11 — all defaults
+	// unlimited; a slow self-host prefill runs minutes before its first
+	// byte), so this constant, not the body idle, bounds the attempt
+	// timer in do and every non-streaming drain.
+	headerTimeout = 30 * time.Second
 )
 
 // wire is the plumbing both faces share: resolved knobs, one HTTP client
@@ -109,7 +118,7 @@ const (
 type wire struct {
 	cfg    config.Provider
 	client *http.Client
-	idle   time.Duration // the wire's request clock: per-read silence ceiling on the SSE body, one-shot deadline on non-streaming drains
+	idle   time.Duration // per-read silence ceiling on the SSE body; <= 0 = unlimited (timeout_ms unset)
 	prices Prices
 }
 
@@ -122,10 +131,13 @@ func New(cfg config.Provider, prices Prices) (Provider, error) {
 	if cfg.Model == "" {
 		return nil, fmt.Errorf("provider: model is required")
 	}
+	if cfg.Type == "anthropic" && (cfg.ReasoningEffort != "" || cfg.EnableThinking != nil || len(cfg.ChatTemplateKwargs) > 0) {
+		return nil, fmt.Errorf("provider: reasoning_effort, enable_thinking, and chat_template_kwargs are openai-face knobs — unset them or switch type to openai")
+	}
 	w := wire{
 		cfg:    cfg,
-		client: newClient(requestTimeout(cfg.TimeoutMS)),
-		idle:   requestTimeout(cfg.TimeoutMS),
+		client: newClient(headerTimeout),
+		idle:   time.Duration(cfg.TimeoutMS) * time.Millisecond,
 		prices: prices,
 	}
 	switch cfg.Type {
@@ -145,18 +157,18 @@ func New(cfg config.Provider, prices Prices) (Provider, error) {
 // Timeout covers reading the streamed body too, so a long generation —
 // slow tokens, a reasoning model streaming past the ceiling — dies
 // mid-stream as a transport-shaped error the loop classifies retriable
-// and dutifully re-sends, paying for the tokens twice. No phase of any
-// exchange is left unbounded by the swap: the attempt itself — dial, the
-// request-body write, and the wait for response headers — is bounded per
-// attempt in do at the wire's request clock; the SSE body's reads carry
-// the wire's idle ceiling (the loop's stream-silence watchdog, §2.8,
-// owns the round); every non-streaming drain carries its own one-shot
-// deadline (drainBody). A custom dialer disables HTTP/2 unless it is
-// asked for, and concurrent rounds share this client — so the attempt
-// flag stays on, keeping the default client's h2 when the endpoint
-// speaks it.
-// ponytail: a server dripping bytes under the idle ceiling forever is
-// bounded by the caller's wall brake, not the wire.
+// and dutifully re-sends, paying for the tokens twice. The attempt itself
+// — dial, the request-body write, and the wait for response headers — is
+// bounded per attempt in do at the header-phase clock; the SSE body's
+// reads carry the configured idle ceiling (unlimited when unset, R11);
+// every non-streaming drain carries its own one-shot deadline
+// (drainBody). A custom dialer disables HTTP/2 unless it is asked for,
+// and concurrent rounds share this client — so the attempt flag stays
+// on, keeping the default client's h2 when the endpoint speaks it.
+// ponytail: with the body idle unlimited by default (R11), a server
+// emitting bytes forever without progress — drips re-arm every liveness
+// clock — is bounded by nothing in hands; the caller's supervision owns
+// it. The accepted residual of the unlimited-default program.
 func newClient(headerTimeout time.Duration) *http.Client {
 	return &http.Client{
 		Transport: &http.Transport{
@@ -195,17 +207,6 @@ func wireTail(path string) string {
 		return rest[i:]
 	}
 	return ""
-}
-
-// requestTimeout defaults the per-request ceiling: zero config must still
-// mean "a stuck read can never hang a round" (§2.1), never unlimited. It
-// bounds the wait for response headers and, per read, a silent body —
-// not the whole exchange (R3): a stream may legitimately run far past it.
-func requestTimeout(ms int64) time.Duration {
-	if ms <= 0 {
-		return 10 * time.Minute
-	}
-	return time.Duration(ms) * time.Millisecond
 }
 
 // defaultWindowTokens is the preflight window when config leaves
@@ -262,7 +263,7 @@ func (w *wire) do(ctx context.Context, newReq func() (*http.Request, error), par
 		// every trip here — this bound and the non-streaming drain's
 		// deadline alike — cancels this attempt only.
 		actx, acancel := context.WithCancel(ctx)
-		t := time.AfterFunc(w.idle, acancel)
+		t := time.AfterFunc(headerTimeout, acancel)
 		resp, err := w.client.Do(req.WithContext(actx))
 		t.Stop()
 		if err != nil {
@@ -278,7 +279,7 @@ func (w *wire) do(ctx context.Context, newReq func() (*http.Request, error), par
 			resp.Body = attemptBody{ReadCloser: resp.Body, release: acancel}
 			return resp, nil
 		}
-		last = classifyResponse(resp, acancel, w.idle, parseErr)
+		last = classifyResponse(resp, acancel, headerTimeout, parseErr)
 		if last.Class != protocol.ErrRetriable {
 			return nil, last
 		}

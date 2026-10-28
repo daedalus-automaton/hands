@@ -56,7 +56,6 @@ func (r *runner) execute(call protocol.ToolCall) (string, *protocol.Event, error
 		full += "\n\n" + strings.TrimSpace(r.pendingWarn)
 		r.pendingWarn = ""
 	}
-	r.queueWarnings(r.budget.addCall())
 	kind := protocol.MessageToolResult
 	msg := protocol.Message{Kind: kind, CallID: call.ID, Text: full}
 	if err := r.record(msg); err != nil {

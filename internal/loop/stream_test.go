@@ -7,7 +7,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/daedalus-automaton/hands/internal/config"
 	"github.com/daedalus-automaton/hands/internal/provider"
@@ -21,11 +20,10 @@ import (
 
 // A byte-dead stream — 200 + SSE headers, then zero body bytes — trips the
 // wire's per-read idle ceiling first, so the round lands class retriable
-// after the loop's bounded re-sends, never stuck. With streamSilence above
-// the wire's default idle, the wire owns byte-dead silence; this is the
-// default-config face of the silence-class coupling. The wire's clock is
-// shrunk via timeout_ms; the loop's is the pinned 20m policy, unreachable
-// in suite time either way.
+// after the loop's bounded re-sends, never stuck. The wire's clock is set
+// here via timeout_ms; unset, the body read is unlimited (R11) and the
+// loop's pinned 20m streamSilence is the only default clock — it would
+// declare the same silence stuck, a policy unreachable in suite time.
 func TestRunByteDeadStreamDiesRetriableAtTheWire(t *testing.T) {
 	var reqs int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -56,19 +54,6 @@ func TestRunByteDeadStreamDiesRetriableAtTheWire(t *testing.T) {
 	}
 	if got := atomic.LoadInt64(&reqs); got != streamAttempts {
 		t.Errorf("wire saw %d requests, want %d — the loop re-sends byte-dead silence instead of declaring it stuck", got, streamAttempts)
-	}
-}
-
-// The policy the constant encodes, pinned at suite speed: streamSilence
-// must sit above the wire's default per-read idle ceiling (provider's
-// zero-config request clock, 10m) — the ordering that keeps byte-dead
-// silence on the wire's retriable face and the failure class describing
-// the fault, not the config. It also clears the serving profile's healthy
-// TTFT band (15+ min prefills), the rationale for how far above.
-func TestStreamSilenceSitsAboveTheWireIdleCeiling(t *testing.T) {
-	const wireIdleDefault = 10 * time.Minute
-	if streamSilence <= wireIdleDefault {
-		t.Fatalf("streamSilence %s sits at or below the wire's default idle ceiling %s: byte-dead silence lands class stuck before the wire's retriable backstop can trip", streamSilence, wireIdleDefault)
 	}
 }
 

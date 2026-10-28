@@ -7,7 +7,6 @@ package protocol
 
 import (
 	"encoding/json"
-	"time"
 )
 
 // EventKind enumerates the typed facts of a round (§2.7). Exactly one
@@ -53,7 +52,7 @@ type Request struct {
 	Prompt   string       `json:"prompt"`           // full user prompt; hands owns no task prompts
 	System   []string     `json:"system,omitempty"` // caller-supplied system additions, before hands' own assembly
 	Delivery DeliverySpec `json:"delivery"`         // the closing tool and the shape of its payload
-	Budget   BudgetSpec   `json:"budget"`           // independent round caps; zero = configured default
+	Budget   BudgetSpec   `json:"budget"`           // the round's opt-in token cap
 }
 
 // DeliverySpec names the delivery tool forced at close and carries the JSON
@@ -63,13 +62,11 @@ type DeliverySpec struct {
 	Schema json.RawMessage `json:"schema,omitempty"`
 }
 
-// BudgetSpec caps one round independently per brake (§2.5). Zero means "use
-// the configured default", never unlimited.
+// BudgetSpec caps one round (§2.5): the opt-in token ceiling. Zero means
+// unlimited — hands ships no default cap and no other brakes; bounding a
+// round in time or money is the caller's policy.
 type BudgetSpec struct {
-	USDCents  int64         `json:"usd_cents"`  // round cost ceiling, in cents
-	MaxTokens int64         `json:"max_tokens"` // total token ceiling
-	MaxCalls  int           `json:"max_calls"`  // tool-call count ceiling
-	Wall      time.Duration `json:"wall"`       // wall-clock ceiling
+	MaxTokens int64 `json:"max_tokens"` // total token ceiling
 }
 
 // MessageKind enumerates the strongly-typed turns of a conversation. Both

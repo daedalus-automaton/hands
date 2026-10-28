@@ -36,15 +36,18 @@ provider:
   url: https://api.anthropic.com
   key: ""                    # the wire credential
   model: ""                  # the model name the wire expects
-  timeout_ms: 480000
+  timeout_ms: 480000         # per-read body idle; unset = unlimited (slow prefills)
   context_tokens: 200000     # sizing knob for window preflight
   max_output_tokens: 16384
   thinking: ""               # on | off | "" (provider default); mapped per wire
+  # openai-face thinking knobs — refused at wire build when type is anthropic:
+  # reasoning_effort: ""      # low | medium | high | ""; "" = the thinking derivation
+  # enable_thinking:          # qwen-stack top-level toggle; unset omits the field
+  # chat_template_kwargs: {}  # vLLM extra-body map, merged verbatim
 
 context:
   import: []                 # CLI names whose global context embeds read-only (claude)
 
 run:
-  budget_usd_cents: 0        # 0 = the built-in default decides
-  warn_frac: 0.70            # budget warning threshold into the loop
+  warn_frac: 0.70            # budget warning threshold into the loop (fires on set caps)
 `

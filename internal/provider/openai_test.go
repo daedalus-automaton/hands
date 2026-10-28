@@ -226,7 +226,8 @@ func TestOpenAIFoldsMessages(t *testing.T) {
 }
 
 // Wire knobs map per wire: thinking on is the effort dial at its middle
-// step; no key means no credential header.
+// step, a directly set dial overrides the derivation, the per-format
+// thinking fields ride as-is, and no key means no credential header.
 func TestOpenAIKnobs(t *testing.T) {
 	t.Run("thinking on maps to medium effort", func(t *testing.T) {
 		rec := roundTrip(t, openaiCfg(func(c *config.Provider) { c.Thinking = "on" }), "data: [DONE]\n\n",
@@ -237,6 +238,60 @@ func TestOpenAIKnobs(t *testing.T) {
 		mustDecode(t, rec.body, &req)
 		if req.ReasoningEffort != "medium" {
 			t.Errorf("reasoning_effort %q, want medium", req.ReasoningEffort)
+		}
+	})
+
+	t.Run("reasoning_effort rides verbatim over the thinking derivation", func(t *testing.T) {
+		rec := roundTrip(t, openaiCfg(func(c *config.Provider) { c.Thinking = "on"; c.ReasoningEffort = "low" }), "data: [DONE]\n\n",
+			[]protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+		var req struct {
+			ReasoningEffort string `json:"reasoning_effort"`
+		}
+		mustDecode(t, rec.body, &req)
+		if req.ReasoningEffort != "low" {
+			t.Errorf("reasoning_effort %q, want the set low, not the derivation", req.ReasoningEffort)
+		}
+	})
+
+	t.Run("enable_thinking reaches the wire as a boolean", func(t *testing.T) {
+		for _, v := range []bool{false, true} {
+			rec := roundTrip(t, openaiCfg(func(c *config.Provider) { c.EnableThinking = &v }), "data: [DONE]\n\n",
+				[]protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+			var req struct {
+				EnableThinking *bool `json:"enable_thinking"`
+			}
+			mustDecode(t, rec.body, &req)
+			// The key must be present and a real boolean: templates compare
+			// booleans, so a stringified "false" would break them.
+			if req.EnableThinking == nil || *req.EnableThinking != v {
+				t.Errorf("enable_thinking %v, want the key present as %v", req.EnableThinking, v)
+			}
+		}
+	})
+
+	t.Run("chat_template_kwargs merged verbatim", func(t *testing.T) {
+		kw := map[string]any{"enable_thinking": false, "num_beams": 5, "stop": []any{"END"}}
+		rec := roundTrip(t, openaiCfg(func(c *config.Provider) { c.ChatTemplateKwargs = kw }), "data: [DONE]\n\n",
+			[]protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+		var req struct {
+			ChatTemplateKwargs map[string]any `json:"chat_template_kwargs"`
+		}
+		mustDecode(t, rec.body, &req)
+		want := map[string]any{"enable_thinking": false, "num_beams": float64(5), "stop": []any{"END"}}
+		if !reflect.DeepEqual(req.ChatTemplateKwargs, want) {
+			t.Errorf("chat_template_kwargs %v, want %v", req.ChatTemplateKwargs, want)
+		}
+	})
+
+	t.Run("defaults omit the thinking keys", func(t *testing.T) {
+		rec := roundTrip(t, openaiCfg(nil), "data: [DONE]\n\n",
+			[]protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+		var raw map[string]json.RawMessage
+		mustDecode(t, rec.body, &raw)
+		for _, key := range []string{"reasoning_effort", "enable_thinking", "chat_template_kwargs"} {
+			if _, ok := raw[key]; ok {
+				t.Errorf("key %q sent with the knob unset, want the default request unchanged", key)
+			}
 		}
 	})
 
@@ -285,7 +340,9 @@ func TestOpenAIKnobs(t *testing.T) {
 
 // The happy stream: text and thinking deltas as they arrive, tool-call
 // shards accumulated into one complete call, usage from the usage chunk,
-// [DONE] closing it out. A malformed chunk degrades silently (§2.1).
+// [DONE] closing it out. A malformed chunk degrades silently (§2.1), and
+// every valid chunk that dispatches nothing hands streams rides as wire
+// liveness (§2.8) — the shape a slow engine's prefill drips.
 func TestOpenAIStreamHappyPath(t *testing.T) {
 	body := `data: {"choices":[{"delta":{"role":"assistant","content":"Hel"}}]}` + "\n\n" +
 		`data: {"choices":[{"delta":{"content":"lo"}}]}` + "\n\n" +
@@ -311,6 +368,10 @@ func TestOpenAIStreamHappyPath(t *testing.T) {
 		{Kind: WireText, Text: "Hel"},
 		{Kind: WireText, Text: "lo"},
 		{Kind: WireThinking, Text: "hmm"},
+		{Kind: WireAlive}, // tool-call shards: they accumulate before the call exists (§3.4)
+		{Kind: WireAlive},
+		{Kind: WireAlive}, // the finish_reason chunk: valid, streams nothing
+		{Kind: WireAlive}, // the usage-only chunk: stored for the finish
 		{Kind: WireToolCall, Call: protocol.ToolCall{ID: "call_1", Name: "deliver", Args: json.RawMessage(`{"a":1}`)}},
 		{Kind: WireUsage, Usage: Usage{InputTokens: 10, OutputTokens: 5, CostSource: CostTokensOnly}},
 	}
@@ -355,7 +416,8 @@ func TestOpenAIStreamSurfacesKeepalives(t *testing.T) {
 }
 
 // Many compatible providers omit the [DONE] sentinel: a stream that ends
-// without it still finishes — calls and usage emitted, channel closed.
+// without it still finishes — calls and usage emitted, channel closed. The
+// usage-only chunk before the end is liveness (§2.8), not the finish.
 func TestOpenAIStreamWithoutDoneSentinel(t *testing.T) {
 	body := `data: {"choices":[{"delta":{"content":"answer"}}]}` + "\n\n" +
 		`data: {"usage":{"prompt_tokens":3,"completion_tokens":2}}` + "\n\n"
@@ -371,6 +433,7 @@ func TestOpenAIStreamWithoutDoneSentinel(t *testing.T) {
 	evs := collect(t, ch)
 	want := []WireEvent{
 		{Kind: WireText, Text: "answer"},
+		{Kind: WireAlive}, // the usage chunk stores its payload; finish emits it
 		{Kind: WireUsage, Usage: Usage{InputTokens: 3, OutputTokens: 2, CostSource: CostTokensOnly}},
 	}
 	if !reflect.DeepEqual(evs, want) {
@@ -496,7 +559,8 @@ func TestOpenAIStreamErrorChunk(t *testing.T) {
 }
 
 // Deviant content shapes degrade, never crash (§2.1): a parts list joins,
-// null carries nothing, and tool arguments may arrive as a whole object.
+// null carries nothing (a valid chunk that streams nothing — liveness,
+// §2.8), and tool arguments may arrive as a whole object.
 func TestOpenAIStreamDeviantShapes(t *testing.T) {
 	body := `data: {"choices":[{"delta":{"content":[{"text":"a"},{"text":"b"}]}}]}` + "\n\n" +
 		`data: {"choices":[{"delta":{"content":null}}]}` + "\n\n" +
@@ -514,6 +578,8 @@ func TestOpenAIStreamDeviantShapes(t *testing.T) {
 	evs := collect(t, ch)
 	want := []WireEvent{
 		{Kind: WireText, Text: "ab"},
+		{Kind: WireAlive}, // content null: valid, dispatches nothing
+		{Kind: WireAlive}, // the whole-object argument accumulates (§3.4)
 		{Kind: WireToolCall, Call: protocol.ToolCall{ID: "c1", Name: "deliver", Args: json.RawMessage(`{"x":1}`)}},
 	}
 	if !reflect.DeepEqual(evs, want) {
@@ -522,7 +588,8 @@ func TestOpenAIStreamDeviantShapes(t *testing.T) {
 }
 
 // Calls are keyed by index while streaming and emitted in index order at
-// finish, whatever order the shards rode in.
+// finish, whatever order the shards rode in. The shards themselves stay
+// liveness until the finish assembles them (§3.4, §2.8).
 func TestOpenAIStreamCallsSortedByIndex(t *testing.T) {
 	body := `data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_2","function":{"name":"second","arguments":"{}"}}]}}]}` + "\n\n" +
 		`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"first","arguments":"{}"}}]}}]}` + "\n\n" +
@@ -536,17 +603,26 @@ func TestOpenAIStreamCallsSortedByIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stream: %v", err)
 	}
-	evs := collect(t, ch)
-	if len(evs) != 2 || evs[0].Kind != WireToolCall || evs[1].Kind != WireToolCall {
-		t.Fatalf("got %+v, want two tool calls", evs)
+	var calls []protocol.ToolCall
+	for _, ev := range collect(t, ch) {
+		switch ev.Kind {
+		case WireAlive:
+		case WireToolCall:
+			calls = append(calls, ev.Call)
+		default:
+			t.Fatalf("unexpected event %+v, want only liveness and complete calls", ev)
+		}
 	}
-	if evs[0].Call.ID != "call_1" || evs[1].Call.ID != "call_2" {
-		t.Errorf("call order %s then %s, want index order call_1 then call_2", evs[0].Call.ID, evs[1].Call.ID)
+	if len(calls) != 2 {
+		t.Fatalf("got %d calls (%v), want 2", len(calls), calls)
+	}
+	if calls[0].ID != "call_1" || calls[1].ID != "call_2" {
+		t.Errorf("call order %s then %s, want index order call_1 then call_2", calls[0].ID, calls[1].ID)
 	}
 }
 
 // A provider that never sends a usage chunk yields no usage event; the
-// calls still arrive.
+// calls still arrive. The shard chunk is liveness until the finish (§2.8).
 func TestOpenAIStreamNoUsageChunk(t *testing.T) {
 	body := `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"deliver","arguments":"{}"}}]}}]}` + "\n\n" +
 		"data: [DONE]\n\n"
@@ -560,8 +636,8 @@ func TestOpenAIStreamNoUsageChunk(t *testing.T) {
 		t.Fatalf("Stream: %v", err)
 	}
 	evs := collect(t, ch)
-	if len(evs) != 1 || evs[0].Kind != WireToolCall {
-		t.Fatalf("got %+v, want exactly the tool call and no usage", evs)
+	if len(evs) != 2 || evs[0].Kind != WireAlive || evs[1].Kind != WireToolCall {
+		t.Fatalf("got %+v, want the shard's liveness then the tool call and no usage", evs)
 	}
 }
 

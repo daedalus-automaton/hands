@@ -33,7 +33,8 @@ func TestServeSlowConsumerDroppedRoundUnblocked(t *testing.T) {
 		}
 	}
 	req := env.request("slow-1")
-	req.Budget.MaxCalls = loopReads + 1000 // the brake must not end the round before the queue overflows
+	// No budget cap is set: rounds are unlimited by default (R11), so only
+	// the queue's overflow can end the slow consumer's connection.
 
 	connSlow := dialWS(t, env.sock)
 	sendFrame(t, connSlow, startFrame(req))

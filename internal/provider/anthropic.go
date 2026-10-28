@@ -59,7 +59,7 @@ func (a *anthropicWire) Stream(ctx context.Context, conv []protocol.Message, too
 		// tripping the wire context on its deadline is safe here — the
 		// path never retries, and the body's close already released its
 		// own attempt context.
-		b := drainBody(resp, cancel, a.idle)
+		b := drainBody(resp, cancel, headerTimeout)
 		cancel()
 		return nil, a.parseError(resp.StatusCode, b)
 	}
@@ -278,6 +278,7 @@ type anthropicStream struct {
 	blocks  map[int]*anthropicBlockAcc
 	synth   int
 	sawStop bool
+	emitted int // WireEvents delivered, the dispatch-per-event liveness baseline
 }
 
 // anthropicBlockAcc is one in-flight content block: tool input via the
@@ -299,6 +300,7 @@ func newAnthropicStream(out chan<- WireEvent, done <-chan struct{}, model string
 func (s *anthropicStream) emit(ev WireEvent) bool {
 	select {
 	case s.out <- ev:
+		s.emitted++
 		return true
 	case <-s.done:
 		return false
@@ -306,23 +308,28 @@ func (s *anthropicStream) emit(ev WireEvent) bool {
 }
 
 // alive reports wire liveness the face carries no payload for: an SSE
-// keep-alive comment, or a line it drops (an unknown event name — the
-// real wire's ping among them — or an unparseable payload). Reaching the
-// loop, it resets the stream-silence clock (§2.8) without touching the
-// turn.
+// keep-alive comment, an unparseable payload, or a parsed event that
+// dispatches nothing hands streams — an unknown name (the real wire's
+// ping among them), a signature_delta, a dropped error shape. Reaching
+// the loop, it resets the stream-silence clock (§2.8) without touching
+// the turn.
 func (s *anthropicStream) alive() {
 	s.emit(WireEvent{Kind: WireAlive})
 }
 
 // event handles one SSE event. Tolerant (§2.1): malformed JSON and
 // unknown event names drop as wire liveness (§2.8) — a deviant provider
-// degrades the round, never crashes it.
+// degrades the round, never crashes it. A parsed event that dispatches
+// nothing hands streams — a signature_delta, a usage-less message_delta,
+// an unknown name — is liveness too (§2.8): receiving it re-arms the
+// loop's clocks.
 func (s *anthropicStream) event(name, data string) error {
 	var ev anthropicSSE
 	if err := json.Unmarshal([]byte(data), &ev); err != nil {
 		s.alive()
 		return nil
 	}
+	n := s.emitted
 	switch name {
 	case "message_start":
 		s.messageStart(&ev)
@@ -335,13 +342,19 @@ func (s *anthropicStream) event(name, data string) error {
 	case "message_delta":
 		s.messageDelta(&ev)
 	default:
-		return s.terminal(name, &ev)
+		if err := s.terminal(name, &ev); err != nil {
+			return err
+		}
+	}
+	if s.emitted == n {
+		s.alive()
 	}
 	return nil
 }
 
 // terminal handles the events that can end the stream: message_stop and
-// the wire's own error event.
+// the wire's own error event. Events that dispatch nothing stay liveness
+// by event()'s dispatch check.
 func (s *anthropicStream) terminal(name string, ev *anthropicSSE) error {
 	switch name {
 	case "message_stop":
@@ -352,14 +365,10 @@ func (s *anthropicStream) terminal(name string, ev *anthropicSSE) error {
 		return s.finish()
 	case "error":
 		if ev.Error == nil {
-			s.alive() // a dropped error shape is still wire liveness (§2.8)
 			return nil
 		}
 		return wireErr(classifyAnthropic(0, ev.Error.Type), 0, ev.Error.Type, ev.Error.Message)
 	}
-	// Any other name is an event this face drops — still wire liveness
-	// (§2.8), so a byte-alive stream never reads as silence.
-	s.alive()
 	return nil
 }
 

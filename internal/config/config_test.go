@@ -52,16 +52,21 @@ provider:
   context_tokens: 200000
   max_output_tokens: 16384
   thinking: "off"
+  reasoning_effort: high
+  enable_thinking: false
+  chat_template_kwargs:
+    enable_thinking: false
+    num_beams: 5
 context:
   import: [claude, agents]
 run:
-  budget_usd_cents: 500
   warn_frac: 0.5
 `
 	c, err := config.Load(writeConfig(t, content))
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
+	f := false
 	want := config.Config{
 		Provider: config.Provider{
 			Type:            "openai",
@@ -72,12 +77,45 @@ run:
 			ContextTokens:   200000,
 			MaxOutputTokens: 16384,
 			Thinking:        "off",
+			ReasoningEffort: "high",
+			EnableThinking:  &f,
+			ChatTemplateKwargs: map[string]any{
+				"enable_thinking": false,
+				"num_beams":       5,
+			},
 		},
 		Context: config.Context{Import: []string{"claude", "agents"}},
-		Run:     config.Run{BudgetUSDCents: 500, WarnFrac: 0.5},
+		Run:     config.Run{WarnFrac: 0.5},
 	}
 	if !reflect.DeepEqual(c, want) {
 		t.Errorf("loaded config:\n got %+v\nwant %+v", c, want)
+	}
+}
+
+// The openai-face thinking knobs load regardless of provider.type: the
+// per-wire-knob rule for them is upheld at provider.New (§4), not at load —
+// so config carries them verbatim, values and all, even on the anthropic
+// face that will refuse them later.
+func TestLoadOpenAIFaceKnobsOnAnyType(t *testing.T) {
+	content := `
+provider:
+  type: anthropic
+  enable_thinking: true
+  chat_template_kwargs:
+    stop: [END, HALT]
+`
+	c, err := config.Load(writeConfig(t, content))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	tr := true
+	if c.Provider.EnableThinking == nil || *c.Provider.EnableThinking != tr {
+		t.Errorf("enable_thinking = %v, want a pointer to true", c.Provider.EnableThinking)
+	}
+	kw := c.Provider.ChatTemplateKwargs["stop"]
+	list, ok := kw.([]any)
+	if !ok || len(list) != 2 || list[0] != "END" || list[1] != "HALT" {
+		t.Errorf("chat_template_kwargs.stop = %#v, want the [END HALT] list", kw)
 	}
 }
 
@@ -150,6 +188,7 @@ func TestLoadRejectsUnknownFields(t *testing.T) {
 		{"unknown run knob", "provider:\n  type: anthropic\nrun:\n  parallel: 4\n"},
 		{"unknown context knob", "provider:\n  type: anthropic\ncontext:\n  depth: 3\n"},
 		{"pruned serve block", "provider:\n  type: anthropic\nserve:\n  addr: :8080\n"},
+		{"pruned budget knob", "provider:\n  type: anthropic\nrun:\n  budget_usd_cents: 500\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -59,7 +59,7 @@ func (o *openaiWire) Stream(ctx context.Context, conv []protocol.Message, tools 
 		// tripping the wire context on its deadline is safe here — the
 		// path never retries, and the body's close already released its
 		// own attempt context.
-		b := drainBody(resp, cancel, o.idle)
+		b := drainBody(resp, cancel, headerTimeout)
 		cancel()
 		return nil, o.parseError(resp.StatusCode, b)
 	}
@@ -86,13 +86,23 @@ func (o *openaiWire) buildRequest(conv []protocol.Message, tools []Tool, force s
 		// terminal rather than token-blind.
 		StreamOptions: &openaiStreamOptions{IncludeUsage: true},
 	}
-	// ponytail: "on" maps to the wire's effort dial at its middle step;
-	// "off" and "" omit it — the chat wire has no general off. ponytail #2:
+	// The thinking knobs (§4): the semantic dial derives the wire's effort
+	// setting, a directly set dial overrides the derivation, and the
+	// per-format fields ride as-is. Empty/absent = omit — default requests
+	// stay byte-identical; a server that rejects a set field 400s
+	// operator-owned, the same class as stream_options.
+	// ponytail: "on" maps to the effort dial at its middle step; "off" and
+	// "" omit it — the chat wire has no general off. ponytail #2:
 	// max_completion_tokens is the current parameter name; servers old
 	// enough to only know max_tokens fail terminal with a clear body.
-	if o.cfg.Thinking == "on" {
+	switch {
+	case o.cfg.ReasoningEffort != "":
+		req.ReasoningEffort = o.cfg.ReasoningEffort
+	case o.cfg.Thinking == "on":
 		req.ReasoningEffort = "medium"
 	}
+	req.EnableThinking = o.cfg.EnableThinking
+	req.ChatTemplateKwargs = o.cfg.ChatTemplateKwargs
 	if force != "" {
 		req.ToolChoice = &openaiToolChoice{Type: "function"}
 		req.ToolChoice.Function.Name = force
@@ -213,6 +223,8 @@ type openaiRequest struct {
 	StreamOptions       *openaiStreamOptions `json:"stream_options,omitempty"`
 	MaxCompletionTokens int64                `json:"max_completion_tokens,omitempty"`
 	ReasoningEffort     string               `json:"reasoning_effort,omitempty"`
+	EnableThinking      *bool                `json:"enable_thinking,omitempty"`
+	ChatTemplateKwargs  map[string]any       `json:"chat_template_kwargs,omitempty"`
 }
 
 type openaiStreamOptions struct {
@@ -289,6 +301,7 @@ type openaiStream struct {
 	usage    *openaiUsage
 	synth    int
 	finished bool
+	emitted  int // WireEvents delivered, the dispatch-per-chunk liveness baseline
 }
 
 // openaiCallAcc is one in-flight tool call: OpenAI shards calls by index,
@@ -302,6 +315,7 @@ type openaiCallAcc struct {
 func (s *openaiStream) emit(ev WireEvent) bool {
 	select {
 	case s.out <- ev:
+		s.emitted++
 		return true
 	case <-s.done:
 		return false
@@ -317,7 +331,10 @@ func (s *openaiStream) alive() {
 
 // event handles one SSE chunk. Tolerant (§2.1): a non-JSON data line
 // drops as wire liveness (§2.8) — a deviant provider degrades the round,
-// never crashes it.
+// never crashes it. A valid chunk that dispatches nothing hands streams —
+// an empty-but-valid delta, a finish_reason, usage-only — is liveness too
+// (§2.8): slow engines drip those during long prefills, and receiving
+// them must re-arm the loop's clocks.
 func (s *openaiStream) event(name, data string) error {
 	if data == "[DONE]" {
 		s.finish()
@@ -331,6 +348,7 @@ func (s *openaiStream) event(name, data string) error {
 	if ch.Error != nil {
 		return s.wireFail(ch.Error)
 	}
+	n := s.emitted
 	for _, c := range ch.Choices {
 		s.delta(&c.Delta)
 		for _, tc := range c.Delta.ToolCalls {
@@ -339,6 +357,9 @@ func (s *openaiStream) event(name, data string) error {
 	}
 	if ch.Usage != nil {
 		s.usage = ch.Usage
+	}
+	if s.emitted == n {
+		s.alive()
 	}
 	return nil
 }

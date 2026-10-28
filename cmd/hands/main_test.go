@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -46,7 +47,9 @@ func TestRunDispatch(t *testing.T) {
 }
 
 // The round verb's flags: the prompt comes from exactly one channel — the
-// remaining words, -f, or piped stdin — and --format is a closed set.
+// remaining words, -f, or piped stdin — --format is a closed set, and the
+// thinking-knob flags ride as overrides, carried verbatim for
+// applyOverrides to fold over the config (§4).
 func TestParseRound(t *testing.T) {
 	promptFile := filepath.Join(t.TempDir(), "prompt.md")
 	if err := os.WriteFile(promptFile, []byte("do the task\n"), 0o644); err != nil {
@@ -59,18 +62,27 @@ func TestParseRound(t *testing.T) {
 		wantPrompt string
 		wantFormat string
 		wantErr    string
+		wantOv     roundOverrides
 	}{
-		{"words are the prompt", []string{"fix", "the", "bug"}, "fix the bug", "text", ""},
-		{"file alone", []string{"-f", promptFile}, "do the task\n", "text", ""},
-		{"words and file together", []string{"-f", promptFile, "ignored words"}, "", "", "one channel"},
-		{"json format", []string{"--format", "json", "go"}, "go", "json", ""},
-		{"unknown format", []string{"--format", "yaml", "go"}, "", "", "--format must be text or json"},
-		{"no prompt at all", nil, "", "", "a prompt is required"},
-		{"missing prompt file", []string{"-f", filepath.Join(t.TempDir(), "absent.md")}, "", "", "no such file"},
+		{"words are the prompt", []string{"fix", "the", "bug"}, "fix the bug", "text", "", roundOverrides{}},
+		{"file alone", []string{"-f", promptFile}, "do the task\n", "text", "", roundOverrides{}},
+		{"words and file together", []string{"-f", promptFile, "ignored words"}, "", "", "one channel", roundOverrides{}},
+		{"json format", []string{"--format", "json", "go"}, "go", "json", "", roundOverrides{}},
+		{"unknown format", []string{"--format", "yaml", "go"}, "", "", "--format must be text or json", roundOverrides{}},
+		{"no prompt at all", nil, "", "", "a prompt is required", roundOverrides{}},
+		{"missing prompt file", []string{"-f", filepath.Join(t.TempDir(), "absent.md")}, "", "", "no such file", roundOverrides{}},
+		{"thinking knobs ride as overrides", []string{
+			"--reasoning-effort", "high", "--enable-thinking", "false",
+			"--chat-template-kwarg", "num_beams=5", "--chat-template-kwarg", "stop=END", "go",
+		}, "go", "text", "", roundOverrides{
+			reasoningEffort: "high",
+			enableThinking:  "false",
+			templateKwargs:  kwargArgs{"num_beams=5", "stop=END"},
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			prompt, format, err := parseRound(tt.args)
+			prompt, format, ov, err := parseRound(tt.args)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
 					t.Fatalf("parseRound(%v): err %v, want it to mention %q", tt.args, err, tt.wantErr)
@@ -85,6 +97,15 @@ func TestParseRound(t *testing.T) {
 			}
 			if format != tt.wantFormat {
 				t.Errorf("format = %q, want %q", format, tt.wantFormat)
+			}
+			if ov.reasoningEffort != tt.wantOv.reasoningEffort {
+				t.Errorf("reasoning-effort override = %q, want %q", ov.reasoningEffort, tt.wantOv.reasoningEffort)
+			}
+			if ov.enableThinking != tt.wantOv.enableThinking {
+				t.Errorf("enable-thinking override = %q, want %q", ov.enableThinking, tt.wantOv.enableThinking)
+			}
+			if !slices.Equal(ov.templateKwargs, tt.wantOv.templateKwargs) {
+				t.Errorf("chat-template-kwarg overrides = %v, want %v", ov.templateKwargs, tt.wantOv.templateKwargs)
 			}
 		})
 	}

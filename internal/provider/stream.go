@@ -29,7 +29,8 @@ var errSSEStop = errors.New("sse: stop")
 // failure — retriable, so the loop re-sends (§3.4) — instead of hanging
 // the round. The caller's own context is untouched, so the loop never
 // mistakes an idle trip for a kill. This is the wire-side backstop
-// (§2.1 "a stuck read can never hang a round"); the loop's stream-silence
+// (§2.1 "a stuck read can never hang a round") — armed only when
+// timeout_ms is set (R11: unset = unlimited); the loop's stream-silence
 // watchdog (§2.8) remains the clock that owns rounds.
 type idleBody struct {
 	r      io.ReadCloser
@@ -38,6 +39,12 @@ type idleBody struct {
 }
 
 func (b *idleBody) Read(p []byte) (int, error) {
+	if b.idle <= 0 {
+		// timeout_ms unset: the body read is the token wait (R11) — a
+		// slow prefill may run hours before its first byte, and the loop's
+		// stream-silence watchdog (§2.8) owns event-silence.
+		return b.r.Read(p)
+	}
 	t := time.AfterFunc(b.idle, b.cancel)
 	n, err := b.r.Read(p)
 	t.Stop()

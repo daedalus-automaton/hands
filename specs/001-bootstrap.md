@@ -69,10 +69,10 @@ The model's only hands. Default posture: the **full set — read/write included*
 
 ### 2.5 Budgets and brakes
 
-- Caps: USD (cents, per round), total tokens, tool-call count, wall clock — independently enforceable. Zero means "use the configured default", not "unlimited", unless config says so explicitly.
-- **Warnings into the loop:** at 70% of the round budget, a warning is appended to the next tool result so the model starts closing before the brake hits; the same threshold is emitted as an event for the caller's UI.
-- **Partial is a state, not a failure.** Every brake (time, cap, provider down) routes through a closing phase: tools swap to the delivery tool only, the call is forced with a fresh short deadline, and the delivery is marked partial with the reason. A braked round delivers declared value or fails loudly with a class — never silently.
-- The closing phase runs on a non-cancellable context (`context.WithoutCancel` + short timeout): time usually runs out *during* a request, and the delivery deserves its own window.
+- Caps: total tokens — the one budget cap, opt-in via the request's `max_tokens`; unset means unlimited, and there are no default caps. Money and time are not hands brakes: bounding a round's spend or duration is the caller's policy (§5).
+- **Warnings into the loop:** at 70% of a set cap, a warning is appended to the next tool result so the model starts closing before the brake hits; the same threshold is emitted as an event for the caller's UI. An unset cap warns nothing.
+- **Partial is a state, not a failure.** The cap brake routes through a closing phase: tools swap to the delivery tool only, the call is forced, and the delivery is marked partial with the reason. A braked round delivers declared value or fails loudly with a class — never silently.
+- The closing phase runs on a non-cancellable context (`context.WithoutCancel`, no built-in deadline): time usually runs out *during* a request, and the closing request's own prefill can outrun any fixed window. The delivery window (60s) arms at the closing turn's first content-bearing stream event — bare keep-alive liveness does not arm it — so closing is 60 seconds of actual delivery attempt, on every backend, however slow the prefill.
 
 ### 2.6 Loop policy
 
@@ -134,7 +134,7 @@ type Request struct {
     Prompt    string            // full user prompt; hands owns no task prompts
     System    []string          // caller-supplied system additions, before hands' own assembly
     Delivery  DeliverySpec      // tool name + JSON schema for the final payload
-    Budget    BudgetSpec        // usd_cents, max_tokens, max_calls, wall
+    Budget    BudgetSpec        // max_tokens — the one cap, opt-in
 }
 type Event struct {
     RoundID string    `json:"round_id"`
@@ -188,18 +188,21 @@ provider:
   url: https://api.anthropic.com
   key: sk-...
   model: claude-sonnet-5-5
-  timeout_ms: 480000
+  timeout_ms: 480000         # per-read body idle; unset = unlimited (R11)
   context_tokens: 200000     # sizing knob for window preflight
   max_output_tokens: 16384
   thinking: "off"            # on | off | "" (provider default); mapped per wire
+  # openai-face thinking knobs — refused at wire build when type is anthropic:
+  # reasoning_effort: ""      # low | medium | high | ""; "" = the thinking derivation
+  # enable_thinking:          # qwen-stack top-level toggle; unset omits the field
+  # chat_template_kwargs: {}  # vLLM extra-body map, merged verbatim
   small_model: false         # opt-in openai-face wiring: promote fenced-JSON tool calls to native tool_calls (§2.1)
 
 context:
   import: []                 # CLI names whose global context embeds read-only
 
 run:
-  budget_usd_cents: 0        # 0 = per-round request value decides
-  warn_frac: 0.70            # warning threshold into the loop
+  warn_frac: 0.70            # warning threshold into the loop (fires on set caps only)
 ```
 
 hands never reads a consumer's configuration and consumers never write hands's: the overlap is conceptual (same provider schema, same precedence rules), not file-level. Task prompts, role definitions, templates, and verdict policy stay entirely with the caller — hands ships harness-level system rules only and accepts the rest per-request in `Request.System` / `Request.Prompt`.
@@ -246,7 +249,7 @@ Three identifiers, each with one job:
 ## 6. Invariants
 
 - **Typed events or nothing:** the caller knows the round only through the protocol; no exit-code folklore, no stdout scraping, no transcript forensics.
-- **Money is the brake; partial is a state;** a braked round delivers declared value or fails with a class.
+- **The token budget is the brake; partial is a state;** a braked round delivers declared value or fails with a class.
 - **The repository is data:** the model never executes anything — no shell, no exec; refusals are reasons, not errors.
 - **The worktree is the only canvas:** the resolver rule set is the contract, enforced per call — the tool surface reads and writes the worktree and nothing else; changes reach the caller only as the worktree diff, findings only as protocol events.
 - **Strong typing end-to-end:** structs up to the terminal render; no positional arrays, no magic indices, no string-matched error handling.
@@ -375,3 +378,7 @@ Five real issues were raised; the maintainer decided all five and the body secti
 ### Open round 3 — resolved 2026-10-23
 
 **R10 — Unix socket only; no TCP.** `hands serve` speaks WebSocket over the unix socket, guarded by filesystem permissions — no token, no TCP. Remote transports (gRPC/REST), if they ever arrive, carry their own transport-level auth with them; hands pre-builds none of it. (§5.1)
+
+### Open round 4 — resolved 2026-10-28
+
+**R11 — All defaults unlimited; the token cap is the only brake.** Against slow self-hosted engines, every hidden default ceiling parked healthy rounds. The USD, tool-call, and wall-clock caps are deleted (the wall was orchestrator stage pacing leaking into hands — time-based pacing is the caller's policy, §5); `BudgetSpec` carries `max_tokens` only, opt-in, no default; `budget_usd_cents` is gone from config. The wire's 10m per-read idle default is gone (`timeout_ms` set is the body idle verbatim, unset unlimited; the header/connect phases stay bounded by their own constant), and the closing phase's 60s window arms at the closing turn's first content-bearing stream event, not at `enterClosing`, so the closing request's own prefill can never outrun it. OpenAI-face thinking knobs join the provider config per format (`reasoning_effort`, `enable_thinking`, `chat_template_kwargs`) so dialect servers can be told to think off; empty-but-valid stream chunks count as wire liveness. (§2.1, §2.5, §4, §6)

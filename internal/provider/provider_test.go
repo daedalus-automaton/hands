@@ -65,18 +65,45 @@ func TestNewEndpointDefaults(t *testing.T) {
 	}
 }
 
-// The per-request ceiling is always bounded: zero config still means ten
-// minutes, never unlimited (§2.1).
-func TestRequestTimeoutDefault(t *testing.T) {
-	if got := requestTimeout(0); got != 10*time.Minute {
-		t.Errorf("requestTimeout(0) = %s, want the 10m ceiling", got)
+// The wire's clocks resolve per R11: timeout_ms is the body idle verbatim
+// — unset (or negative) means unlimited, the token wait the loop's
+// stream-silence watchdog owns — while the header phases keep their own
+// constant, and no whole-request client timeout survives (R3).
+func TestNewResolvesClocks(t *testing.T) {
+	p, err := New(config.Provider{Type: "anthropic", Model: "m"}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
 	}
-	if got := requestTimeout(-5); got != 10*time.Minute {
-		t.Errorf("requestTimeout(-5) = %s, want the 10m ceiling", got)
+	w := p.(*anthropicWire)
+	if w.idle != 0 {
+		t.Errorf("body idle %s with timeout_ms unset, want unlimited (<= 0)", w.idle)
 	}
-	if got := requestTimeout(480_000); got != 8*time.Minute {
-		t.Errorf("requestTimeout(480000) = %s, want 8m", got)
+	if w.client.Timeout != 0 {
+		t.Errorf("client timeout %s, want none — a whole-request ceiling kills long streams (R3)", w.client.Timeout)
 	}
+	tr, ok := w.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport is %T, want *http.Transport", w.client.Transport)
+	}
+	if tr.ResponseHeaderTimeout != headerTimeout {
+		t.Errorf("header timeout %s, want the %s constant", tr.ResponseHeaderTimeout, headerTimeout)
+	}
+
+	p, err = New(config.Provider{Type: "openai", Model: "m", TimeoutMS: 250}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got := p.(*openaiWire).idle; got != 250*time.Millisecond {
+		t.Errorf("body idle %s, want the configured 250ms verbatim", got)
+	}
+	p, err = New(config.Provider{Type: "openai", Model: "m", TimeoutMS: -5}, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got := p.(*openaiWire).idle; got > 0 {
+		t.Errorf("body idle %s with a negative timeout_ms, want unlimited", got)
+	}
+
 	zero := wire{cfg: config.Provider{}}
 	if got := zero.maxOutput(); got != 16384 {
 		t.Errorf("maxOutput() zero config = %d, want the 16384 default", got)
@@ -84,6 +111,31 @@ func TestRequestTimeoutDefault(t *testing.T) {
 	capped := wire{cfg: config.Provider{MaxOutputTokens: 2048}}
 	if got := capped.maxOutput(); got != 2048 {
 		t.Errorf("maxOutput() = %d, want 2048", got)
+	}
+}
+
+// The one-wire-knob rule for the thinking fields (§4): set on the
+// anthropic face they refuse to build a wire; the openai face takes them.
+func TestNewRefusesOpenAIFaceKnobsOnAnthropic(t *testing.T) {
+	f := false
+	tests := []struct {
+		name string
+		mut  func(*config.Provider)
+	}{
+		{"reasoning_effort", func(c *config.Provider) { c.ReasoningEffort = "high" }},
+		{"enable_thinking", func(c *config.Provider) { c.EnableThinking = &f }},
+		{"chat_template_kwargs", func(c *config.Provider) { c.ChatTemplateKwargs = map[string]any{"k": "v"} }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := New(anthropicCfg(tt.mut), nil)
+			if err == nil || !strings.Contains(err.Error(), "openai-face") {
+				t.Fatalf("New(anthropic + %s): err %v, want the openai-face refusal", tt.name, err)
+			}
+			if _, err := New(openaiCfg(tt.mut), nil); err != nil {
+				t.Fatalf("New(openai + %s): %v, want the knobs accepted", tt.name, err)
+			}
+		})
 	}
 }
 

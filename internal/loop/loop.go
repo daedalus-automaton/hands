@@ -25,19 +25,13 @@ import (
 
 // Tuning constants: the loop's policy numbers, declared once.
 const (
-	// closingTimeout is the fresh short deadline the closing phase gets
-	// (§2.5): time usually runs out during a request, and the delivery
-	// deserves its own window.
-	closingTimeout = 60 * time.Second
-
 	// streamSilence is the liveness interval (§2.8): a round emitting
 	// nothing past it is declared stuck. A dead stream and a slow prefill
 	// are indistinguishable at this boundary, so the value is a policy for
 	// their union: it clears the serving profile's documented healthy TTFT
-	// (prefill-bound rounds run 15+ min before the first event) and sits
-	// above the wire's default per-read idle ceiling (10m), so byte-dead
-	// silence dies retriable at the wire — the class the same outage's 502
-	// face gets — and stuck keeps only true event-silence. ponytail: a
+	// (prefill-bound rounds run 15+ min before the first event) and, with
+	// the wire's per-read idle unlimited by default (§2.1), stuck is the
+	// only default clock that catches byte-dead silence. ponytail: a
 	// fixed policy until a knob is actually needed — no config surface
 	// asks for one yet.
 	streamSilence = 20 * time.Minute
@@ -56,13 +50,19 @@ const (
 	eventTextCap = 2000
 )
 
+// closingWindow is the closing phase's delivery window (§2.5), armed at
+// the closing turn's first content-bearing stream event — not at
+// enterClosing, and bare keep-alive liveness does not arm it — so the
+// window covers 60 seconds of actual delivery attempt on every backend,
+// however long the closing request's own prefill runs. A var so the test
+// suite can shrink it.
+var closingWindow = 60 * time.Second
+
 // Knobs carries the round's configured defaults (§4 run block), resolved
-// by the caller from config. The request's own Budget values win over
-// these; these win over the built-in defaults.
+// by the caller from config.
 type Knobs struct {
-	WarnFrac        float64  // budget warning threshold; <=0 → DefaultWarnFrac
-	DefaultUSDCents int64    // run.budget_usd_cents; 0 → loop default
-	Imports         []string // context.import names for system assembly
+	WarnFrac float64  // budget warning threshold; <=0 → DefaultWarnFrac
+	Imports  []string // context.import names for system assembly
 }
 
 // Store is the loop's view of the session store (§2.2): the three calls a
@@ -165,7 +165,7 @@ func newRunner(ctx context.Context, p provider.Provider, store Store, set *tools
 		emit:        emit,
 		offered:     offered,
 		sys:         sys,
-		budget:      newTracker(req.Budget, knobs.DefaultUSDCents, knobs.WarnFrac),
+		budget:      newTracker(req.Budget, knobs.WarnFrac),
 		padMsg:      -1,
 		deliverName: determineDeliverName(set),
 	}
@@ -284,7 +284,7 @@ func (r *runner) event(kind protocol.EventKind, payload any) protocol.Event {
 // drive is the turn loop: brake checks between turns, the closing phase
 // when a brake trips, and exactly one terminal event at the end. The
 // caller's kill switch is watched only while working — the closing phase
-// detaches (§2.5) and runs out its own fresh window.
+// detaches (§2.5) and delivers out its own window.
 func (r *runner) drive() (protocol.Event, error) {
 	for {
 		if r.closing == "" {
@@ -304,12 +304,15 @@ func (r *runner) drive() (protocol.Event, error) {
 }
 
 // enterClosing flips into the closing phase (§2.5): tools swap to the
-// delivery tool only, the call is forced, and the phase gets its own
-// non-cancellable window. The brake itself is announced as a warning
-// event and as a user message the model acts on.
+// delivery tool only, the call is forced, and the phase detaches onto a
+// non-cancellable context with no built-in deadline — the closing
+// request's own prefill can outrun any fixed window, so the delivery
+// window arms later, at the closing turn's first content-bearing stream
+// event (bare keep-alive liveness does not arm it). The brake itself is
+// announced as a warning event and as a user message the model acts on.
 func (r *runner) enterClosing(reason string) {
 	r.closing = reason
-	r.closeCtx, r.closeCancel = context.WithTimeout(context.WithoutCancel(r.ctx), closingTimeout)
+	r.closeCtx, r.closeCancel = context.WithCancel(context.WithoutCancel(r.ctx))
 	r.emit(r.event(protocol.EventWarning, protocol.WarningPayload{Message: "[hands]: " + reason}))
 	msg := protocol.Message{Kind: protocol.MessageUser,
 		Text: "[hands]: " + reason + ". Stop working and deliver now with the " + r.deliverName + " tool."}

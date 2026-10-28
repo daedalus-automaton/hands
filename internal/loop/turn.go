@@ -108,11 +108,21 @@ func (r *runner) once(defs []provider.Tool) (string, []protocol.ToolCall, *provi
 	if r.closing == "" {
 		kill = r.ctx.Done() // nil in the closing phase: blocks forever, by design
 	}
+	// The closing delivery window (§2.5): armed at the closing turn's
+	// first content-bearing stream event — never before, and bare
+	// keep-alive liveness does not arm it (one-chunk-then-silence prefill
+	// must not start the clock at t≈0) — so the closing request's own
+	// prefill waits as long as the backend needs, and the 60s covers
+	// delivery attempt only. Nil until armed: blocks forever.
+	var closeArm <-chan time.Time
 	for {
 		select {
 		case <-time.After(streamSilence):
 			cancel()
 			return "", nil, nil, errStuck
+		case <-closeArm:
+			cancel()
+			return "", nil, nil, fmt.Errorf("closing delivery window expired: %w", context.DeadlineExceeded)
 		case <-kill:
 			cancel()
 			return "", nil, nil, fmt.Errorf("%w: %w", errKilled, r.ctx.Err())
@@ -124,6 +134,9 @@ func (r *runner) once(defs []provider.Tool) (string, []protocol.ToolCall, *provi
 					return "", nil, nil, err
 				}
 				return text.String(), calls, usage, nil
+			}
+			if r.closing != "" && closeArm == nil && ev.Kind != provider.WireAlive {
+				closeArm = time.After(closingWindow)
 			}
 			if err := r.absorb(ev, &text, &calls, &usage); err != nil {
 				return "", nil, nil, err

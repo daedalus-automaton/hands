@@ -27,12 +27,15 @@ import (
 // the viewer (D9). The loop is the same one module consumers call
 // in-process.
 func cmdRound(args []string, resume string) error {
-	prompt, format, err := parseRound(args)
+	prompt, format, overrides, err := parseRound(args)
 	if err != nil {
 		return err
 	}
 	cfg, err := loadConfig()
 	if err != nil {
+		return err
+	}
+	if err := applyOverrides(&cfg.Provider, overrides); err != nil {
 		return err
 	}
 	p, err := provider.New(cfg.Provider, nil)
@@ -66,9 +69,8 @@ func cmdRound(args []string, resume string) error {
 		Delivery: cliDelivery(),
 	}
 	knobs := loop.Knobs{
-		WarnFrac:        cfg.Run.WarnFrac,
-		DefaultUSDCents: cfg.Run.BudgetUSDCents,
-		Imports:         cfg.Context.Import,
+		WarnFrac: cfg.Run.WarnFrac,
+		Imports:  cfg.Context.Import,
 	}
 	extra, err := subagentExtras(p, store, knobs, worktree, req.RoundID)
 	if err != nil {
@@ -83,23 +85,82 @@ func cmdRound(args []string, resume string) error {
 }
 
 // parseRound parses round's flags and resolves the prompt: the remaining
-// words, the -f file, or piped stdin, and a validated --format.
-func parseRound(args []string) (prompt, format string, err error) {
+// words, the -f file, or piped stdin, a validated --format, and the
+// thinking-knob overrides (§4).
+func parseRound(args []string) (prompt, format string, ov roundOverrides, err error) {
 	fs := flag.NewFlagSet("round", flag.ContinueOnError)
 	promptFile := fs.String("f", "", "read the task prompt from this file")
 	formatPtr := fs.String("format", "text", "output format: text or json")
+	fs.StringVar(&ov.reasoningEffort, "reasoning-effort", "", "openai-face effort dial: low|medium|high (overrides the config file)")
+	fs.StringVar(&ov.enableThinking, "enable-thinking", "", "openai-face qwen thinking toggle: true|false (overrides the config file)")
+	fs.Var(&ov.templateKwargs, "chat-template-kwarg", "vLLM chat_template_kwargs entry k=v; repeatable")
 	if err := fs.Parse(args); err != nil {
-		return "", "", err
+		return "", "", ov, err
 	}
 	if prompt, err = readPrompt(*promptFile, fs.Args()); err != nil {
-		return "", "", err
+		return "", "", ov, err
 	}
 	switch *formatPtr {
 	case "text", jsonFormat:
 	default:
-		return "", "", fmt.Errorf("--format must be text or json, got %q", *formatPtr)
+		return "", "", ov, fmt.Errorf("--format must be text or json, got %q", *formatPtr)
 	}
-	return prompt, *formatPtr, nil
+	return prompt, *formatPtr, ov, nil
+}
+
+// roundOverrides carries the CLI's thinking-knob flags: set ones override
+// the config file's provider values.
+type roundOverrides struct {
+	reasoningEffort string
+	enableThinking  string // "true" | "false" | "" = leave the config value
+	templateKwargs  kwargArgs
+}
+
+// kwargArgs accumulates repeated --chat-template-kwarg flags.
+type kwargArgs []string
+
+func (k *kwargArgs) String() string { return strings.Join(*k, ", ") }
+
+func (k *kwargArgs) Set(v string) error { *k = append(*k, v); return nil }
+
+// applyOverrides folds the round flags over the loaded provider config.
+// The kwarg value rides as JSON when it parses (false, 512, {...}) and as
+// a string otherwise — templates compare booleans, so
+// enable_thinking=false must not land as "false". Duplicate keys: last
+// flag wins. The openai-face rule for a mismatched wire type is enforced
+// where every path meets: provider.New.
+func applyOverrides(p *config.Provider, ov roundOverrides) error {
+	if ov.reasoningEffort != "" {
+		p.ReasoningEffort = ov.reasoningEffort
+	}
+	switch ov.enableThinking {
+	case "":
+	case "true":
+		t := true
+		p.EnableThinking = &t
+	case "false":
+		f := false
+		p.EnableThinking = &f
+	default:
+		return fmt.Errorf("--enable-thinking must be true or false, got %q", ov.enableThinking)
+	}
+	if len(ov.templateKwargs) > 0 {
+		if p.ChatTemplateKwargs == nil {
+			p.ChatTemplateKwargs = map[string]any{}
+		}
+		for _, kv := range ov.templateKwargs {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok || k == "" {
+				return fmt.Errorf("--chat-template-kwarg must be k=v, got %q", kv)
+			}
+			var decoded any
+			if err := json.Unmarshal([]byte(v), &decoded); err != nil {
+				decoded = v
+			}
+			p.ChatTemplateKwargs[k] = decoded
+		}
+	}
+	return nil
 }
 
 // cliDelivery is the CLI face's delivery shape: a round must deliver

@@ -29,12 +29,14 @@ import (
 
 // fakeTurn is one scripted provider reply.
 type fakeTurn struct {
-	Text  string
-	Calls []protocol.ToolCall
-	Usage *provider.Usage
-	Fail  error // returned by Stream before any channel exists
-	Block bool  // the stream emits nothing and closes only on ctx done
-	Alive int   // keep-alive liveness events dripped before the turn's payload
+	Text     string
+	Calls    []protocol.ToolCall
+	Usage    *provider.Usage
+	Fail     error         // returned by Stream before any channel exists
+	Block    bool          // the stream emits nothing and closes only on ctx done
+	Stall    bool          // the stream emits its content, then goes silent until ctx done
+	Alive    int           // keep-alive liveness events dripped before the turn's payload
+	AliveGap time.Duration // pause between the dripped liveness events (paced from the consumer's side)
 }
 
 // streamCall records one Stream invocation's observable inputs.
@@ -94,19 +96,42 @@ func (f *fakeProvider) Stream(ctx context.Context, conv []protocol.Message, ts [
 		}()
 		return ch, nil
 	}
-	for i := 0; i < turn.Alive; i++ {
-		ch <- provider.WireEvent{Kind: provider.WireAlive}
+	if turn.Stall {
+		go func() {
+			if turn.Text != "" {
+				ch <- provider.WireEvent{Kind: provider.WireText, Text: turn.Text}
+			}
+			for _, c := range turn.Calls {
+				ch <- provider.WireEvent{Kind: provider.WireToolCall, Call: c}
+			}
+			<-ctx.Done() // content delivered, then event-silence until the request dies
+			close(ch)
+		}()
+		return ch, nil
 	}
-	if turn.Text != "" {
-		ch <- provider.WireEvent{Kind: provider.WireText, Text: turn.Text}
+	feed := func() {
+		for i := 0; i < turn.Alive; i++ {
+			if turn.AliveGap > 0 && i > 0 {
+				time.Sleep(turn.AliveGap)
+			}
+			ch <- provider.WireEvent{Kind: provider.WireAlive}
+		}
+		if turn.Text != "" {
+			ch <- provider.WireEvent{Kind: provider.WireText, Text: turn.Text}
+		}
+		for _, c := range turn.Calls {
+			ch <- provider.WireEvent{Kind: provider.WireToolCall, Call: c}
+		}
+		if turn.Usage != nil {
+			ch <- provider.WireEvent{Kind: provider.WireUsage, Usage: *turn.Usage}
+		}
+		close(ch)
 	}
-	for _, c := range turn.Calls {
-		ch <- provider.WireEvent{Kind: provider.WireToolCall, Call: c}
+	if turn.AliveGap > 0 {
+		go feed() // paced: the consumer receives the events over real time
+		return ch, nil
 	}
-	if turn.Usage != nil {
-		ch <- provider.WireEvent{Kind: provider.WireUsage, Usage: *turn.Usage}
-	}
-	close(ch)
+	feed()
 	return ch, nil
 }
 
@@ -648,29 +673,28 @@ func TestRunClosingAcceptsViolatingDelivery(t *testing.T) {
 	}
 }
 
-// A provider accounted tokens-only states no cost figure, so the money
-// brake stays dormant even at a one-cent cap — the other brakes carry the
-// round (§2.5).
-func TestRunUSDBudgetDormantWithoutCost(t *testing.T) {
+// An unset budget is unlimited (§2.5, R11): usage far past any built-in
+// default neither warns nor brakes — the round runs until it finishes.
+func TestRunUnsetBudgetNeverBrakes(t *testing.T) {
 	h := newHarness(t)
 	p := newFakeProvider(0, 0,
 		fakeTurn{
-			Calls: []protocol.ToolCall{toolCall("c1", "note", `{"text": "cheap"}`)},
-			Usage: &provider.Usage{InputTokens: 5000, CostSource: provider.CostTokensOnly},
+			Calls: []protocol.ToolCall{toolCall("c1", "note", `{"text": "big"}`)},
+			Usage: &provider.Usage{InputTokens: 3_000_000, CostSource: provider.CostTokensOnly},
 		},
-		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c2", `{"summary": "free"}`)}},
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c2", `{"summary": "unbounded"}`)}},
 	)
-	req := testRequest(h.worktree, "work")
-	req.Budget.USDCents = 1
+	req := testRequest(h.worktree, "work") // Budget stays the zero value
 	res := runRound(h, nil, p, req, Knobs{})
 
+	assertStream(t, res, req.RoundID)
 	term := terminalOf(t, res)
 	if term.Kind != protocol.EventDelivered {
-		t.Fatalf("terminal %s (err %v), want delivered — tokens-only cost never trips the money brake", term.Kind, res.err)
+		t.Fatalf("terminal %s (err %v), want delivered — an unset cap never brakes", term.Kind, res.err)
 	}
 	for _, ev := range res.events {
 		if p, ok := ev.Payload.(protocol.WarningPayload); ok {
-			t.Errorf("unexpected warning %q from a dormant money brake", p.Message)
+			t.Errorf("unexpected warning %q from an unset cap", p.Message)
 		}
 	}
 }

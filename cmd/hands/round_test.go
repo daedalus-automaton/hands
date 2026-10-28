@@ -8,11 +8,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/daedalus-automaton/hands/internal/config"
 	"github.com/daedalus-automaton/hands/internal/session"
 )
 
@@ -245,4 +247,104 @@ func TestCLIExportUnknownSessionFails(t *testing.T) {
 	if err == nil || !errors.Is(err, session.ErrNoSession) {
 		t.Fatalf("export of an unknown token: err %v, want session.ErrNoSession", err)
 	}
+}
+
+// The override fold (§4): CLI set-flags win over the config file, absent
+// flags leave it untouched, and kwarg values ride as JSON when they parse —
+// templates compare booleans, so enable_thinking=false must not land as
+// "false". The openai-face rule for a mismatched wire is provider.New's.
+func TestApplyOverrides(t *testing.T) {
+	base := func() *config.Provider {
+		tr := true
+		return &config.Provider{
+			Type:               "openai",
+			ReasoningEffort:    "medium",
+			EnableThinking:     &tr,
+			ChatTemplateKwargs: map[string]any{"num_beams": 4},
+		}
+	}
+
+	t.Run("set flags win over config", func(t *testing.T) {
+		p := base()
+		ov := roundOverrides{reasoningEffort: "high", enableThinking: "false"}
+		if err := applyOverrides(p, ov); err != nil {
+			t.Fatalf("applyOverrides: %v", err)
+		}
+		if p.ReasoningEffort != "high" {
+			t.Errorf("reasoning_effort = %q, want the flag's high", p.ReasoningEffort)
+		}
+		if p.EnableThinking == nil || *p.EnableThinking {
+			t.Errorf("enable_thinking = %v, want the flag's false", p.EnableThinking)
+		}
+	})
+
+	t.Run("absent flags leave the config values", func(t *testing.T) {
+		p := base()
+		if err := applyOverrides(p, roundOverrides{}); err != nil {
+			t.Fatalf("applyOverrides: %v", err)
+		}
+		if p.ReasoningEffort != "medium" {
+			t.Errorf("reasoning_effort = %q, want the config's medium", p.ReasoningEffort)
+		}
+		if p.EnableThinking == nil || !*p.EnableThinking {
+			t.Errorf("enable_thinking = %v, want the config's true", p.EnableThinking)
+		}
+		if got := p.ChatTemplateKwargs["num_beams"]; got != 4 {
+			t.Errorf("num_beams = %#v, want the config's untouched 4", got)
+		}
+	})
+
+	t.Run("kwarg values decode as JSON when they parse", func(t *testing.T) {
+		p := base()
+		ov := roundOverrides{templateKwargs: kwargArgs{
+			"enable_thinking=false", "num_beams=512", `stop=["END"]`, `sampling={"top_p":0.9}`, "label=plain",
+		}}
+		if err := applyOverrides(p, ov); err != nil {
+			t.Fatalf("applyOverrides: %v", err)
+		}
+		if got := p.ChatTemplateKwargs["enable_thinking"]; got != false {
+			t.Errorf("enable_thinking = %#v, want the boolean false", got)
+		}
+		if got := p.ChatTemplateKwargs["num_beams"]; got != float64(512) {
+			t.Errorf("num_beams = %#v, want the JSON number", got)
+		}
+		if got := p.ChatTemplateKwargs["stop"]; !reflect.DeepEqual(got, []any{"END"}) {
+			t.Errorf("stop = %#v, want the JSON array", got)
+		}
+		if got := p.ChatTemplateKwargs["sampling"]; !reflect.DeepEqual(got, map[string]any{"top_p": 0.9}) {
+			t.Errorf("sampling = %#v, want the JSON object", got)
+		}
+		if got := p.ChatTemplateKwargs["label"]; got != "plain" {
+			t.Errorf("label = %#v, want the bare string", got)
+		}
+	})
+
+	t.Run("duplicate kwarg keys: last flag wins", func(t *testing.T) {
+		p := base()
+		ov := roundOverrides{templateKwargs: kwargArgs{"num_beams=1", "num_beams=9"}}
+		if err := applyOverrides(p, ov); err != nil {
+			t.Fatalf("applyOverrides: %v", err)
+		}
+		if got := p.ChatTemplateKwargs["num_beams"]; got != float64(9) {
+			t.Errorf("num_beams = %#v, want the last flag's 9", got)
+		}
+	})
+
+	t.Run("malformed kwargs are refused", func(t *testing.T) {
+		for _, kv := range []string{"novalue", "=x"} {
+			p := base()
+			err := applyOverrides(p, roundOverrides{templateKwargs: kwargArgs{kv}})
+			if err == nil || !strings.Contains(err.Error(), kv) {
+				t.Errorf("kwarg %q: err %v, want a k=v refusal naming it", kv, err)
+			}
+		}
+	})
+
+	t.Run("an invalid enable-thinking value is refused", func(t *testing.T) {
+		p := base()
+		err := applyOverrides(p, roundOverrides{enableThinking: "maybe"})
+		if err == nil || !strings.Contains(err.Error(), "must be true or false") {
+			t.Errorf("enable-thinking maybe: err %v, want the true/false refusal", err)
+		}
+	})
 }
