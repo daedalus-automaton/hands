@@ -17,6 +17,12 @@
 // through its session UUID (§5.3), the same path a serve restart sends it
 // down.
 //
+// A thinking-heavy round grows its buffer per emitted delta until
+// eviction: thinking events are buffered like any other, because
+// exempting them would break the gapless index == seq replay contract,
+// so keepBuffers' round count under-counts that memory and a late
+// reattach replays every buffered delta.
+//
 // Liveness is two layers: WS ping/pong per connection here, stream-silence
 // per round unchanged in the loop (§2.8). Auth is the socket's filesystem
 // permissions (R10): mode 0600 on ~/.config/hands/hands.sock — no token,

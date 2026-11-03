@@ -35,6 +35,7 @@ func (v *viewer) event(ev protocol.Event) {
 		_ = json.NewEncoder(v.out).Encode(ev)
 		return
 	}
+	// Unknown payload kinds — thinking included — render nothing here by design.
 	switch p := ev.Payload.(type) {
 	case protocol.StartedPayload:
 		fmt.Fprintf(v.progress, "session %s\n", p.Session)

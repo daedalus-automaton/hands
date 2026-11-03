@@ -80,6 +80,15 @@ type Store interface {
 // It returns the round's one terminal event — Delivered and Partial with a
 // nil error, Failed with the classified error. A caller cancellation is
 // cooperative: death routes through a terminal event, class killed (§2.8).
+//
+// emit runs synchronously on this goroutine (§3.3): a blocked emit
+// suspends the stream receive and the stream-silence watchdog together —
+// that clock arms only while once()'s select waits — so a slow consumer
+// never trips stuck: it defers the declaration and queues wire events in
+// the provider's buffered channel, and a wedged emit is unbounded by any
+// loop-side clock. A consumer that cannot keep up owns the backpressure —
+// no buffering here — and per-delta thinking events raise per-round emit
+// volume by orders of magnitude over today's ~5.
 // extra carries the composition root's optional additions to the working
 // phase's tool set — the task tool (spec 002, §6 step 3); the closing
 // phase swaps to the delivery tool regardless.

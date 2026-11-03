@@ -153,8 +153,8 @@ func (r *runner) absorb(ev provider.WireEvent, text *strings.Builder, calls *[]p
 		text.WriteString(ev.Text)
 	case provider.WireThinking:
 		// Thinking deltas are not carried by protocol.Message —
-		// backlog/bugs/thinking-replay-protocol-gap.md — so they
-		// cannot be replayed and are dropped here.
+		// open-work.md §1.3 — so they cannot be replayed and are
+		// dropped here.
 	case provider.WireToolCall:
 		*calls = append(*calls, ev.Call)
 	case provider.WireUsage:
