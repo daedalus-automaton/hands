@@ -28,6 +28,14 @@ type ToolResultPayload struct {
 	Truncated bool   `json:"truncated"`
 }
 
+// TextPayload rides EventText: one settled assistant turn's reply text,
+// verbatim and uncapped — the round's model output crossing to the caller.
+// A turn that replies without calling deliver still crosses here, so the
+// deliver payload alone is not the round's caller-visible output.
+type TextPayload struct {
+	Text string `json:"text"`
+}
+
 // UsagePayload rides EventUsage: one request's raw token totals (§2.1).
 // CostSource names where the cost figure came from — reported,
 // price_table, or tokens_only (no dollars figure exists).

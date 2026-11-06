@@ -17,10 +17,11 @@ func sampleEvents() []protocol.Event {
 		{RoundID: "r", Seq: 0, Kind: protocol.EventStarted, Payload: protocol.StartedPayload{Session: "sess-1"}},
 		{RoundID: "r", Seq: 1, Kind: protocol.EventToolCall, Payload: protocol.ToolCallPayload{Call: protocol.ToolCall{ID: "c1", Name: "read", Args: []byte(`{"path":"notes.txt"}`)}}},
 		{RoundID: "r", Seq: 2, Kind: protocol.EventToolResult, Payload: protocol.ToolResultPayload{CallID: "c1", Name: "read", Text: "alpha line\nbeta line"}},
-		{RoundID: "r", Seq: 3, Kind: protocol.EventUsage, Payload: protocol.UsagePayload{InputTokens: 12, OutputTokens: 5, CostSource: "tokens_only"}},
-		{RoundID: "r", Seq: 4, Kind: protocol.EventNote, Payload: protocol.NotePayload{Version: 1, Entries: 2}},
-		{RoundID: "r", Seq: 5, Kind: protocol.EventWarning, Payload: protocol.WarningPayload{Message: "mind the budget"}},
-		{RoundID: "r", Seq: 6, Kind: protocol.EventDelivered, Payload: protocol.DeliveredPayload{Payload: []byte(`{"summary":"done"}`)}},
+		{RoundID: "r", Seq: 3, Kind: protocol.EventText, Payload: protocol.TextPayload{Text: "the settled reply"}},
+		{RoundID: "r", Seq: 4, Kind: protocol.EventUsage, Payload: protocol.UsagePayload{InputTokens: 12, OutputTokens: 5, CostSource: "tokens_only"}},
+		{RoundID: "r", Seq: 5, Kind: protocol.EventNote, Payload: protocol.NotePayload{Version: 1, Entries: 2}},
+		{RoundID: "r", Seq: 6, Kind: protocol.EventWarning, Payload: protocol.WarningPayload{Message: "mind the budget"}},
+		{RoundID: "r", Seq: 7, Kind: protocol.EventDelivered, Payload: protocol.DeliveredPayload{Payload: []byte(`{"summary":"done"}`)}},
 	}
 }
 
@@ -32,7 +33,7 @@ func TestViewerJSONModeStreamsEventsOnly(t *testing.T) {
 		v.event(ev)
 	}
 	lines := strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")
-	if len(lines) != 7 {
+	if len(lines) != 8 {
 		t.Fatalf("json mode wrote %d lines, want one per event", len(lines))
 	}
 	for i, line := range lines {
@@ -50,10 +51,10 @@ func TestViewerJSONModeStreamsEventsOnly(t *testing.T) {
 
 	// The terminal event already carries the payload: json mode adds no
 	// second vocabulary on stdout (D9).
-	if err := v.finish(sampleEvents()[6]); err != nil {
+	if err := v.finish(sampleEvents()[7]); err != nil {
 		t.Fatalf("finish delivered: %v", err)
 	}
-	if len(strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")) != 7 {
+	if len(strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n")) != 8 {
 		t.Errorf("finish wrote past the event stream: %q", out.String())
 	}
 }
@@ -62,7 +63,7 @@ func TestViewerTextModeRendersProgress(t *testing.T) {
 	var out, progress strings.Builder
 	v := &viewer{out: &out, progress: &progress}
 
-	for _, ev := range sampleEvents()[:6] {
+	for _, ev := range sampleEvents()[:7] {
 		v.event(ev)
 	}
 	progressText := progress.String()
@@ -78,6 +79,11 @@ func TestViewerTextModeRendersProgress(t *testing.T) {
 		if !strings.Contains(progressText, want) {
 			t.Errorf("progress %q lacks %q", progressText, want)
 		}
+	}
+	// Reply text renders nothing here by design — it is the json face's
+	// event, not a progress line.
+	if strings.Contains(progressText, "the settled reply") {
+		t.Errorf("text mode rendered the reply text event: %q", progressText)
 	}
 	if out.Len() != 0 {
 		t.Errorf("text mode wrote %q to stdout before finishing", out.String())

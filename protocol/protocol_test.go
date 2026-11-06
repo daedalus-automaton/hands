@@ -24,6 +24,7 @@ func TestEventKindValues(t *testing.T) {
 		{protocol.EventStarted, "started"},
 		{protocol.EventToolCall, "tool_call"},
 		{protocol.EventToolResult, "tool_result"},
+		{protocol.EventText, "text"},
 		{protocol.EventUsage, "usage"},
 		{protocol.EventNote, "note"},
 		{protocol.EventWarning, "warning"},
@@ -41,8 +42,8 @@ func TestEventKindValues(t *testing.T) {
 		}
 		seen[tt.kind] = tt.want
 	}
-	if len(seen) != 9 {
-		t.Errorf("event vocabulary has %d distinct kinds, want 9", len(seen))
+	if len(seen) != 10 {
+		t.Errorf("event vocabulary has %d distinct kinds, want 10", len(seen))
 	}
 }
 

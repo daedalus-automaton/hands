@@ -80,6 +80,7 @@ func TestEventPayloadsRoundTrip(t *testing.T) {
 		{RoundID: "r", Seq: 5, Kind: protocol.EventDelivered, Payload: protocol.DeliveredPayload{Payload: json.RawMessage(`{"a":1}`)}},
 		{RoundID: "r", Seq: 6, Kind: protocol.EventPartial, Payload: protocol.PartialPayload{Payload: json.RawMessage(`{}`), Reason: "brake"}},
 		{RoundID: "r", Seq: 7, Kind: protocol.EventFailed, Payload: protocol.FailedPayload{Class: "killed", Reason: "why"}},
+		{RoundID: "r", Seq: 8, Kind: protocol.EventText, Payload: protocol.TextPayload{Text: "a settled reply"}},
 	}
 	for _, ev := range events {
 		line, err := json.Marshal(ev)
@@ -101,6 +102,14 @@ func TestEventPayloadsRoundTrip(t *testing.T) {
 	for _, want := range []string{`"round_id":"r"`, `"seq":0`, `"kind":"started"`, `"session":"s1"`} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("started event %s lacks %s", raw, want)
+		}
+	}
+	// events[8] is the text event; its kind string and the payload's field
+	// name are the wire contract the reply crosses on.
+	raw, _ = json.Marshal(events[8])
+	for _, want := range []string{`"kind":"text"`, `"text":"a settled reply"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("text event %s lacks %s", raw, want)
 		}
 	}
 }

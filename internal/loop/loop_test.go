@@ -440,6 +440,86 @@ func TestRunNoToolCallTolerance(t *testing.T) {
 	}
 }
 
+// A settled turn's reply crosses to the caller as a text event (§2.7): a
+// reply without a tool call is exactly the turn whose output would
+// otherwise strand in the store, so the deliver payload alone is not the
+// round's caller-visible output.
+func TestRunReplyTextCrossesToTheCaller(t *testing.T) {
+	h := newHarness(t)
+	p := newFakeProvider(0, 0,
+		fakeTurn{Text: "reading the notes first"},
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c1", `{"summary": "done"}`)}},
+	)
+	req := testRequest(h.worktree, "work")
+	res := runRound(h, nil, p, req, Knobs{})
+
+	assertStream(t, res, req.RoundID)
+	term := terminalOf(t, res)
+	if term.Kind != protocol.EventDelivered {
+		t.Fatalf("terminal %s (err %v), want delivered", term.Kind, res.err)
+	}
+	wantKinds(t, res, "started", "text", "tool_call", "tool_result", "delivered")
+	var replies []string
+	for _, ev := range res.events {
+		if p, ok := ev.Payload.(protocol.TextPayload); ok {
+			replies = append(replies, p.Text)
+		}
+	}
+	if len(replies) != 1 || replies[0] != "reading the notes first" {
+		t.Errorf("text events carried %q, want the one reply verbatim", replies)
+	}
+}
+
+// The reply text crosses verbatim and uncapped — the event cap truncates
+// tool_result payloads only (§2.7) — and it rides a turn that also calls
+// tools, not just a no-tool reply.
+func TestRunReplyTextIsVerbatimAndUncapped(t *testing.T) {
+	h := newHarness(t)
+	big := strings.Repeat("word ", 800) // 4000 runes, past the tool_result event cap
+	p := newFakeProvider(0, 0,
+		fakeTurn{Text: big, Calls: []protocol.ToolCall{toolCall("c1", "read", `{"path": "notes.txt"}`)}},
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c2", `{"summary": "done"}`)}},
+	)
+	req := testRequest(h.worktree, "read and answer")
+	res := runRound(h, nil, p, req, Knobs{})
+
+	assertStream(t, res, req.RoundID)
+	term := terminalOf(t, res)
+	if term.Kind != protocol.EventDelivered {
+		t.Fatalf("terminal %s (err %v), want delivered", term.Kind, res.err)
+	}
+	wantKinds(t, res, "started", "text", "tool_call", "tool_result", "tool_call", "tool_result", "delivered")
+	for _, ev := range res.events {
+		if p, ok := ev.Payload.(protocol.TextPayload); ok {
+			if p.Text != big {
+				t.Errorf("text event is %d runes, want the reply verbatim at %d runes, uncapped",
+					len([]rune(p.Text)), len([]rune(big)))
+			}
+			return
+		}
+	}
+	t.Error("the turn's reply never crossed as a text event")
+}
+
+// An empty settled turn — no text, no calls — crosses no text event; its
+// only answer is the tolerance reminder (§2.6).
+func TestRunEmptyTurnEmitsNoTextEvent(t *testing.T) {
+	h := newHarness(t)
+	p := newFakeProvider(0, 0,
+		fakeTurn{},
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c1", `{"summary": "recovered"}`)}},
+	)
+	req := testRequest(h.worktree, "work")
+	res := runRound(h, nil, p, req, Knobs{})
+
+	assertStream(t, res, req.RoundID)
+	term := terminalOf(t, res)
+	if term.Kind != protocol.EventDelivered {
+		t.Fatalf("terminal %s (err %v), want delivered", term.Kind, res.err)
+	}
+	wantKinds(t, res, "started", "tool_call", "tool_result", "delivered")
+}
+
 // The same successful call three times in a row is livelock; refusals and
 // errors break the pattern — a told model is a correcting model (§2.4, §7).
 func TestRunLivelockKillsOnThirdIdenticalCall(t *testing.T) {

@@ -20,6 +20,7 @@ const (
 	EventStarted    EventKind = "started"
 	EventToolCall   EventKind = "tool_call"
 	EventToolResult EventKind = "tool_result"
+	EventText       EventKind = "text"
 	EventUsage      EventKind = "usage"
 	EventNote       EventKind = "note"
 	EventWarning    EventKind = "warning"

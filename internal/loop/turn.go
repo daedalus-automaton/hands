@@ -184,6 +184,12 @@ func (r *runner) settleAssistant(text string, calls []protocol.ToolCall) error {
 	if text == "" && len(calls) == 0 {
 		return nil
 	}
+	if text != "" {
+		// The settled reply crosses to the caller here, before the no-tool
+		// accounting runs on it — a reply without a tool call is exactly
+		// the turn whose output would otherwise strand in the store.
+		r.emit(r.event(protocol.EventText, protocol.TextPayload{Text: text}))
+	}
 	kind := protocol.MessageAssistant
 	if len(calls) > 0 {
 		kind = protocol.MessageToolCall
