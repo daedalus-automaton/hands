@@ -4,3 +4,4 @@
 |---|---|---|
 | 001 | [bootstrap.md](001-bootstrap.md) | design — review resolved (§11), execution-ready |
 | 002 | [subagents.md](002-subagents.md) | design — Q&A resolved (§4, §7.3), execution-ready (§6, §7.4) |
+| 003 | [prefix-stability.md](003-prefix-stability.md) | design — Q&A resolved (§4, §5), execution-ready (§6); one amendment confirm open |
