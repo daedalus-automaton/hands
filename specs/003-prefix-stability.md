@@ -21,7 +21,7 @@ Two facts bound the whole design. First, on the incident's backend the zeros app
 
 ## 2. Design intent
 
-Make the request prefix hands sends on resume as byte-stable as the truth allows, under the long-run trio: stability (no new permanent surfaces, no eroding invariants), quality (signals stay truthful years from now), experience (restart-heavy ops stop paying a full re-prefill per restart on caching backends). Implementation complexity is explicitly out of scope for the decisions; the trio decides.
+Make the request prefix hands sends on resume as byte-stable as the truth allows: restart-heavy ops stop paying a full re-prefill per restart on caching backends. Implementation complexity is explicitly out of scope for the decisions.
 
 ## 3. File map (applied over the implemented feature)
 

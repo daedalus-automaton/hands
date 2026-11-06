@@ -46,7 +46,7 @@ Options:
 
 Recommendation: A — no config schema, no discovery, no trust surface; hands core stays a library and the CLI can later add one or two built-ins if a real use appears. Trade-off: no markdown drop-in authoring; that is a consumer convenience, not a core need (YAGNI).
 
-- Answer: A — the trio confirms it: no new permanent surfaces to carry forever (stability), a compile-checked roster that cannot drift from code (quality), nothing to discover, validate, or gate on trust at load time (experience).
+- Answer: A.
 
 ### Q2: Execution model — sequential or parallel children?
 
@@ -58,7 +58,7 @@ Options:
 
 Recommendation: A — the smallest diff that delivers the feature; parallelism is a loop restructure that no current use demands (YAGNI), and the channel-based shape does not paint us into it. Trade-off: multi-scout workflows run serialized (slower wall-clock) until B is ever justified.
 
-- Answer: A — the trio confirms it: the loop's single-in-flight contract is never eroded and no interleaved-progress surface is added (stability); the parent transcript stays a clean, ordered record (quality); wall-clock serialization is the one cost, and it is bounded by child count (experience).
+- Answer: A.
 
 ### Q3: Are child rounds persisted, and how are they linked?
 
@@ -69,9 +69,9 @@ Options:
 - B: ephemeral children (pi-style) — no store rows; nothing to migrate, but no forensics and the child's trace is unrecoverable.
 - C: dedicated child-rounds table — parallel schema, duplicated replay logic; a second mechanism for no gain.
 
-Recommendation: A — the store already handles everything, the linkage column is the whole diff, and cheap forensics is a long-run experience win. Trade-off: one migration and child rows accumulate (acceptable; sessions are prunable like any other).
+Recommendation: A — the store already handles everything, the linkage column is the whole diff, and forensics stay cheap. Trade-off: one migration and child rows accumulate (acceptable; sessions are prunable like any other).
 
-- Answer: A — the trio confirms it: one nullable column, no second mechanism (stability); a child's full trace is recoverable and attachable years later, where ephemeral children destroy the evidence (experience, decisive); replay keeps using the one audited path (quality).
+- Answer: A.
 
 ### Q4: Budget source for a child?
 
@@ -83,7 +83,7 @@ Options:
 
 Recommendation: A — sequential children + recursion bar + visible usage already bound total cost; a cross-goroutine shared ledger is new synchronization logic for a bound A achieves more simply. Trade-off: a runaway parent could serially overspend, mitigated by usage-in-result.
 
-- Answer: A — the trio confirms it: no cross-goroutine synchronized ledger, no coupling between child brakes and parent state (stability); each child's cost signal is clean and per-child, not a moving share of a shrinking pool (quality); spend stays bounded per child with usage surfaced to the parent (experience).
+- Answer: A.
 
 ### Q5: Recursion policy?
 
@@ -93,7 +93,7 @@ Options:
 
 Recommendation: A — unambiguous forever, zero mechanism (an omission, not a check); opencode reaches the same place with an override and it is the one piece of its design worth copying verbatim. Trade-off: a child cannot delegate, which is exactly the point.
 
-- Answer: A — the trio confirms it: the "a task tool call never nests" invariant holds with zero mechanism and cannot erode (stability); there is no depth setting to misconfigure or silently exceed (quality); no depth semantics to document or debug (experience).
+- Answer: A.
 
 ### Q6: What exactly does the parent's tool result contain?
 
@@ -101,9 +101,9 @@ Options:
 - A: final text + usage summary, capped size (pi caps at 50 KB); full trace lives in the child round.
 - B: full child transcript inlined — no cap needed but floods the parent context window and doubles storage of every token the child produced.
 
-Recommendation: A — the parent needs the answer and the cost, not the transcript; the cap keeps a runaway child from blowing the parent's window (long-run quality: the parent's context stays trustworthy). Trade-off: parent cannot cite child internals without attaching the child round — which it can.
+Recommendation: A — the parent needs the answer and the cost, not the transcript; the cap keeps a runaway child from blowing the parent's window. Trade-off: parent cannot cite child internals without attaching the child round — which it can.
 
-- Answer: A — the trio confirms it: no transcript-inlining surface is added (stability); the parent's context window stays a trustworthy signal regardless of child size (quality, decisive); forensics on child internals go through `attach` on the child round, the already-audited lens (experience).
+- Answer: A.
 
 ## 5. Invariant restatement
 
@@ -134,12 +134,12 @@ Verification commands: `go build -o /dev/null ./...`, `go test ./...` (targeted:
 
 Sources: [opencode MCP docs](https://opencode.ai/docs/mcp-servers/), [Mario Zechner's pi post](https://mariozechner.at/posts/2025-11-30-pi-coding-agent), [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk).
 
-### 7.2 Decided (long-run trio)
+### 7.2 Decided
 
 - **An MCP tool is just another tool call.** MCP tools enter the existing `internal/tools` registry and interface — no second execution model, no new agent surface, no new provider face. The subagent work's per-loop tool allowlist scopes which rounds see which MCP tools for free.
 - **R7 holds verbatim: hands never execs.** The MCP client is transport-agnostic: it speaks the protocol over an `io.Reader`/`io.Writer` pair (stdio) and over HTTP/SSE (remote). For local servers, the **embedding consumer owns the process** — the composition root execs the server and hands its pipes; the hands tree contains no exec anywhere.
 - **Tools-only scope.** The client implements `tools/list` and `tools/call` — the stable core of the protocol. Resources, prompts, sampling, elicitation, roots: out of scope until a consumer demands one (YAGNI).
-- **Definition surface is the Go API** — same trio answer as Q1: the consumer registers servers programmatically with an **explicit tool allowlist**. No config schema (stability), and the allowlist keeps tool descriptions from bloating the parent context — the failure opencode itself documents (quality/experience).
+- **Definition surface is the Go API** — same answer as Q1: the consumer registers servers programmatically with an **explicit tool allowlist**; no config schema, and the allowlist keeps tool descriptions from bloating the parent context — the failure opencode itself documents.
 - **Naming and failure semantics**: tools are registered as `mcp_<server>_<tool>` (unambiguous provenance, collision-free with built-ins); a failed server means its tools are **absent from the registry, never stubs**; tool-call errors map into the existing typed error vocabulary and the closed refusal surface — no new error taxonomy.
 - **No OAuth in core.** Remote auth is header-based at registration (consumer supplies credentials); the 401/OAuth/dynamic-registration machinery is a consumer concern. Call timeouts reuse the provider layer's bounded-timeout patterns.
 
@@ -154,7 +154,7 @@ Options:
 - B: official `modelcontextprotocol/go-sdk` — full protocol coverage maintained upstream; v1.0.0 only since late 2025, and it pulls the whole protocol surface for two methods.
 - C: no client in hands — consumer-side adapter only (the a2a option-1 shape).
 
-Recommendation: A — stability: no churn-prone dependency and no new permanent API beyond one small package; quality: the tools-only surface is tiny and protocol-stable, so drift risk is bounded, and it matches hands' existing hand-rolled-wire precedent; experience: zero dependency tax. Trade-off: hands owns protocol-drift watch for the two methods — small, and the escape hatch to B stays open if the surface ever grows.
+Recommendation: A — no churn-prone dependency and no new permanent API beyond one small package; the tools-only surface is tiny and protocol-stable, so drift risk is bounded, and it matches hands' existing hand-rolled-wire precedent. Trade-off: hands owns protocol-drift watch for the two methods — small, and the escape hatch to B stays open if the surface ever grows.
 
 - Answer: A (2026-10-25)
 
@@ -166,7 +166,7 @@ Options:
 - A: transport-agnostic client — the core ships both the pipe transport and the HTTP/SSE transport; consumers exec local servers themselves and hand hands the pipes.
 - B: remote-only — smallest client, but cuts off the majority of existing servers.
 
-Recommendation: A — experience: the consumer can use the existing server ecosystem on day one instead of waiting for hosted servers; stability: R7 stays verbatim because the exec lives in consumer code, not the hands tree; quality: one client, two transports, one test surface. Trade-off: pipe-lifecycle edge cases (half-close, stalled stderr) become hands test surface — bounded and testable, unlike an R7 exception, which would erode the invariant forever.
+Recommendation: A — the consumer can use the existing server ecosystem on day one instead of waiting for hosted servers; R7 stays verbatim because the exec lives in consumer code, not the hands tree; one client, two transports, one test surface. Trade-off: pipe-lifecycle edge cases (half-close, stalled stderr) become hands test surface — bounded and testable, unlike an R7 exception.
 
 - Answer: A (2026-10-25) — opencode's dual-transport stance is replicated: hands speaks both wires. The one opencode mechanism that cannot cross over is exec-from-config (R7 bars exec in the hands tree), so that boundary moves to the composition root: the consumer execs the local server and hands the pipes to hands. Stdio in MCP is the wire, not an output surface — JSON-RPC requests go into the server's stdin, tool definitions and results come back on its stdout as ordinary tool results in the parent round; the server's stderr is its log stream and is drained or ignored by the consumer, never reaching the model.
 
