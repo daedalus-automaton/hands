@@ -249,6 +249,133 @@ func TestCLIExportUnknownSessionFails(t *testing.T) {
 	}
 }
 
+// --recovery-model names the recovery seat's model; absent, it stays empty
+// and the seat is off (the default), and the positional prompt still
+// parses alongside the flag.
+func TestParseRoundRecoveryModelFlag(t *testing.T) {
+	prompt, _, ov, err := parseRound([]string{"--recovery-model", "seat-model", "build", "the", "thing"})
+	if err != nil {
+		t.Fatalf("parseRound: %v", err)
+	}
+	if prompt != "build the thing" {
+		t.Errorf("prompt %q, want the positional words parsed alongside the flag", prompt)
+	}
+	if ov.recoveryModel != "seat-model" {
+		t.Errorf("recovery model %q, want the flag's seat-model", ov.recoveryModel)
+	}
+
+	if _, _, ov, err := parseRound([]string{"build", "the", "thing"}); err != nil || ov.recoveryModel != "" {
+		t.Fatalf("default parse: recovery model %q (err %v), want empty — the seat is off by default", ov.recoveryModel, err)
+	}
+}
+
+// sseProseReply is the smallest Anthropic stream that strands its content:
+// a settled text reply with no tool call — the turn shape the recovery
+// seat exists for.
+func sseProseReply(text string) string {
+	ev := func(name, data string) string { return "event: " + name + "\ndata: " + data + "\n\n" }
+	return ev("message_start", `{"message":{"usage":{"input_tokens":20,"output_tokens":1}}}`) +
+		ev("content_block_start", `{"index":0,"content_block":{"type":"text"}}`) +
+		ev("content_block_delta", `{"index":0,"delta":{"type":"text_delta","text":`+jsonString(text)+`}}`) +
+		ev("content_block_stop", `{"index":0}`) +
+		ev("message_delta", `{"usage":{"output_tokens":9}}`) +
+		ev("message_stop", `{}`)
+}
+
+// The CLI recovery seat end to end: --recovery-model wires the seat from
+// the same provider config with the model swapped, the stranded prose turn
+// is transcribed by that seat model on the wire, and the round delivers
+// the seat's payload instead of riding the reminder to no-delivery.
+func TestCLIRecoverySeatEndToEnd(t *testing.T) {
+	e2eHome(t)
+	prose := strings.Join([]string{
+		"I read the notes file at the worktree root and found two lines inside it.",
+		"The first line says alpha line and the second one says beta line.",
+		"No file in the worktree was created or edited during this round.",
+		"A grep over the folder turns up no other mention of alpha anywhere.",
+		"The task asked for a summary and that summary is ready for the delivery call.",
+		"Both lines are plain text and neither one was modified by this round.",
+	}, "\n")
+
+	var mu sync.Mutex
+	hits := 0
+	var seatBody []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		hits++
+		seatHit := hits >= 2
+		if hits == 2 {
+			seatBody = b
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		if seatHit {
+			io.WriteString(w, sseDeliverReply(`{"summary": "transcribed by the seat"}`))
+			return
+		}
+		io.WriteString(w, sseProseReply(prose))
+	}))
+	defer srv.Close()
+	writeE2EConfig(t, srv.URL)
+
+	stdout, stderr, err := capture(t, func() error {
+		return run([]string{"round", "--recovery-model", "seat-model", "summarize", "the", "notes"})
+	})
+	if err != nil {
+		t.Fatalf("hands round: %v\nstderr: %s", err, stderr)
+	}
+	var payload struct {
+		Summary string `json:"summary"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+		t.Fatalf("stdout %q is not the delivery payload: %v", stdout, err)
+	}
+	if payload.Summary != "transcribed by the seat" {
+		t.Errorf("payload summary %q, want the seat's transcription", payload.Summary)
+	}
+
+	// The seat's request named the seat's model and carried only the
+	// transcription instruction and the stranded reply — the round's own
+	// prompt stays out of hands' internal wiring.
+	mu.Lock()
+	defer mu.Unlock()
+	if hits != 2 {
+		t.Errorf("%d wire requests, want the stranded turn and the seat's only", hits)
+	}
+	var body struct {
+		Model    string `json:"model"`
+		Messages []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(seatBody, &body); err != nil {
+		t.Fatalf("seat request %q is not JSON: %v", seatBody, err)
+	}
+	if body.Model != "seat-model" {
+		t.Errorf("seat request model %q, want the --recovery-model value, not the config's", body.Model)
+	}
+	if len(body.Messages) != 1 || body.Messages[0].Role != "user" {
+		t.Errorf("seat request carries %d messages (%+v), want the single user turn", len(body.Messages), body.Messages)
+	}
+	var seatText strings.Builder
+	for _, block := range body.Messages[0].Content {
+		seatText.WriteString(block.Text)
+	}
+	for _, want := range []string{"[hands]:", "Call deliver now", prose} {
+		if !strings.Contains(seatText.String(), want) {
+			t.Errorf("seat request lacks %q", want)
+		}
+	}
+	if strings.Contains(seatText.String(), "summarize the notes") {
+		t.Errorf("seat request leaks the round's own prompt: %q", seatText.String())
+	}
+}
+
 // The override fold (§4): CLI set-flags win over the config file, absent
 // flags leave it untouched, and kwarg values ride as JSON when they parse —
 // templates compare booleans, so enable_thinking=false must not land as

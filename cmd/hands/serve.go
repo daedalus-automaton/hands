@@ -58,6 +58,7 @@ func cmdServe(args []string) error {
 	err = serve.New(ctx, p, store, loop.Knobs{
 		WarnFrac: cfg.Run.WarnFrac,
 		Imports:  cfg.Context.Import,
+		Seat:     seatFactory(cfg.Provider),
 	}).Serve(l)
 	os.Remove(sock)
 	if ctx.Err() != nil {

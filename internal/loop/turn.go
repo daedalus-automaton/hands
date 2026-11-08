@@ -35,7 +35,7 @@ func (r *runner) turn() (*protocol.Event, error) {
 		return r.fail(protocol.ClassTerminal, storeFail(err), err)
 	}
 	if len(calls) == 0 {
-		return r.noToolTurn()
+		return r.noToolTurn(text)
 	}
 	return r.runCalls(calls)
 }

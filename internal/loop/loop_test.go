@@ -34,6 +34,7 @@ type fakeTurn struct {
 	Usage    *provider.Usage
 	Fail     error         // returned by Stream before any channel exists
 	Block    bool          // the stream emits nothing and closes only on ctx done
+	Wedged   bool          // the stream emits nothing, ignores its context, and never closes on cancellation — closed late purely as a goroutine leak guard
 	Stall    bool          // the stream emits its content, then goes silent until ctx done
 	Alive    int           // keep-alive liveness events dripped before the turn's payload
 	AliveGap time.Duration // pause between the dripped liveness events (paced from the consumer's side)
@@ -92,6 +93,18 @@ func (f *fakeProvider) Stream(ctx context.Context, conv []protocol.Message, ts [
 	if turn.Block {
 		go func() {
 			<-ctx.Done()
+			close(ch)
+		}()
+		return ch, nil
+	}
+	if turn.Wedged {
+		// A wedged stream: emits nothing, ignores its context, never
+		// closes on cancellation — the provider shape the direct kill
+		// case in a drain's select exists for. The late close is a
+		// goroutine leak guard only; the context is deliberately not
+		// watched.
+		go func() {
+			time.Sleep(10 * time.Second)
 			close(ch)
 		}()
 		return ch, nil

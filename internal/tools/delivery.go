@@ -47,7 +47,7 @@ func (d *Delivery) Def() (string, json.RawMessage) {
 }
 
 func (d *Delivery) Call(ctx context.Context, args json.RawMessage) string {
-	payload, err := normalizeDelivery(args)
+	payload, err := NormalizeDelivery(args)
 	if err != nil {
 		return "error: the delivery arguments are not valid JSON (" + err.Error() + ") — send the payload as a JSON object matching the schema"
 	}
@@ -61,7 +61,7 @@ func (d *Delivery) Payload() (json.RawMessage, bool) {
 	return d.payload, d.delivered
 }
 
-// normalizeDelivery accepts the three argument shapes models actually
+// NormalizeDelivery accepts the three argument shapes models actually
 // produce (§2.3) and returns the payload bytes:
 //
 //   - the payload object itself — the normal shape, passed through;
@@ -69,12 +69,15 @@ func (d *Delivery) Payload() (json.RawMessage, bool) {
 //     holding the JSON payload object, or one bare JSON string holding it;
 //   - raw args — any other bare JSON value, passed through.
 //
-// Unwrapping is deliberately narrow: only a single-field object (or a bare
-// string) whose value parses as a JSON object unwraps, because a payload
-// that legitimately embeds JSON-in-a-string field is far rarer than the
-// shape confusion it paper over. A wrong guess degrades to a one-round
-// schema correction (§2.6), never to silence.
-func normalizeDelivery(args json.RawMessage) (json.RawMessage, error) {
+// The delivery tool applies it to the model's arguments, and the loop's
+// recovery seat applies it to the seat's — one normalization for every
+// producer of delivery arguments. Unwrapping is deliberately narrow: only
+// a single-field object (or a bare string) whose value parses as a JSON
+// object unwraps, because a payload that legitimately embeds
+// JSON-in-a-string field is far rarer than the shape confusion it paper
+// over. A wrong guess degrades to a one-round schema correction (§2.6),
+// never to silence.
+func NormalizeDelivery(args json.RawMessage) (json.RawMessage, error) {
 	if len(bytes.TrimSpace(args)) == 0 {
 		return nil, fmt.Errorf("delivery is empty") // an empty delivery carries nothing
 	}

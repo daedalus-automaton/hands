@@ -54,6 +54,15 @@ type Request struct {
 	System   []string     `json:"system,omitempty"` // caller-supplied system additions, before hands' own assembly
 	Delivery DeliverySpec `json:"delivery"`         // the closing tool and the shape of its payload
 	Budget   BudgetSpec   `json:"budget"`           // the round's opt-in token cap
+	// RecoveryModel names the model of the recovery seat (optional): when a
+	// turn produces content-bearing prose but no tool call, the seat — a
+	// different model, so the reply is not re-decoded on the same one —
+	// transcribes the prose into the delivery payload and the round
+	// delivers instead of riding the reminder to its strike terminal.
+	// Empty disables the seat: the historical reminder path runs. The
+	// model id is caller-supplied wiring (R2, R3 — hands owns no model
+	// identities); the seat's provider is built by Knobs.Seat.
+	RecoveryModel string `json:"recovery_model,omitempty"`
 }
 
 // DeliverySpec names the delivery tool forced at close and carries the JSON
