@@ -103,6 +103,19 @@ func (o *openaiWire) buildRequest(conv []protocol.Message, tools []Tool, force s
 	}
 	req.EnableThinking = o.cfg.EnableThinking
 	req.ChatTemplateKwargs = o.cfg.ChatTemplateKwargs
+	// The sampler knobs: set ones ride under the serving stack's own field
+	// names, unset ones stay nil and out of the body — the provider's
+	// baked defaults apply, and default requests stay byte-identical. The
+	// anthropic-face mismatch is refused where every path meets,
+	// provider.New, like the thinking knobs.
+	s := o.cfg.Sampler
+	req.Temperature, req.TopP, req.TopK, req.MinP, req.Seed =
+		s.Temperature, s.TopP, s.TopK, s.MinP, s.Seed
+	req.FrequencyPenalty, req.PresencePenalty, req.RepetitionPenalty =
+		s.FrequencyPenalty, s.PresencePenalty, s.RepetitionPenalty
+	req.RepetitionContextSize, req.NoRepeatNgramSize, req.NgramWindow =
+		s.RepetitionContextSize, s.NoRepeatNgramSize, s.NgramWindow
+	req.XTCProbability, req.XTCThreshold = s.XTCProbability, s.XTCThreshold
 	if force != "" {
 		req.ToolChoice = &openaiToolChoice{Type: "function"}
 		req.ToolChoice.Function.Name = force
@@ -225,6 +238,22 @@ type openaiRequest struct {
 	ReasoningEffort     string               `json:"reasoning_effort,omitempty"`
 	EnableThinking      *bool                `json:"enable_thinking,omitempty"`
 	ChatTemplateKwargs  map[string]any       `json:"chat_template_kwargs,omitempty"`
+	// The sampler knobs: serving-stack field names verbatim, and pointers
+	// with omitempty so only set knobs appear — an explicit zero still
+	// sends, an unset one never becomes 0.
+	Temperature           *float64 `json:"temperature,omitempty"`
+	TopP                  *float64 `json:"top_p,omitempty"`
+	TopK                  *int     `json:"top_k,omitempty"`
+	MinP                  *float64 `json:"min_p,omitempty"`
+	Seed                  *int     `json:"seed,omitempty"`
+	FrequencyPenalty      *float64 `json:"frequency_penalty,omitempty"`
+	PresencePenalty       *float64 `json:"presence_penalty,omitempty"`
+	RepetitionPenalty     *float64 `json:"repetition_penalty,omitempty"`
+	RepetitionContextSize *int     `json:"repetition_context_size,omitempty"`
+	NoRepeatNgramSize     *int     `json:"no_repeat_ngram_size,omitempty"`
+	NgramWindow           *int     `json:"ngram_window,omitempty"`
+	XTCProbability        *float64 `json:"xtc_probability,omitempty"`
+	XTCThreshold          *float64 `json:"xtc_threshold,omitempty"`
 }
 
 type openaiStreamOptions struct {

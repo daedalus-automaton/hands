@@ -36,6 +36,9 @@ type Config struct {
 // three thinking fields below are the ruled exception, carried flat on the
 // provider (§4 per-format thinking values) with the one-wire rule upheld
 // at provider.New: set on the anthropic face, they refuse to build a wire.
+// The Sampler block rides the same refusal but not the file: its ruled
+// transport is the round's --sampler args (D1, 2026-11-12), so its keys
+// are yaml-invisible and land here from the CLI fold only.
 type Provider struct {
 	Type               string         `yaml:"type"` // anthropic | openai — required, no silent default
 	URL                string         `yaml:"url"`
@@ -48,6 +51,28 @@ type Provider struct {
 	ReasoningEffort    string         `yaml:"reasoning_effort"`     // openai face: the effort dial; "" = the thinking derivation
 	EnableThinking     *bool          `yaml:"enable_thinking"`      // openai face: top-level qwen-stack toggle; unset omits the field
 	ChatTemplateKwargs map[string]any `yaml:"chat_template_kwargs"` // openai face: vLLM extra-body map, merged verbatim
+	Sampler            Sampler        `yaml:"-"`                    // openai face: set by hands round's --sampler args, never the file
+}
+
+// Sampler is the closed set of per-request sampler knobs the openai face
+// carries, under the serving stack's own field names (never renamed or
+// normalized). Every knob is a pointer: nil stays out of the request body
+// entirely — the provider's baked defaults apply — while a set knob rides
+// even at an explicit zero.
+type Sampler struct {
+	Temperature           *float64
+	TopP                  *float64
+	TopK                  *int
+	MinP                  *float64
+	Seed                  *int
+	FrequencyPenalty      *float64
+	PresencePenalty       *float64
+	RepetitionPenalty     *float64
+	RepetitionContextSize *int
+	NoRepeatNgramSize     *int
+	NgramWindow           *int
+	XTCProbability        *float64
+	XTCThreshold          *float64
 }
 
 // Context is the pre-fill scope that is configurable (§2.9, D6): only the

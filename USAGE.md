@@ -63,6 +63,24 @@ Hands → caller frames: `{"op":"event","event":{...protocol.Event...}}` — exa
 
 `~/.config/hands/config.yaml` — provider-only (§4): `provider.type` (`anthropic` | `openai`, required), `url` (the endpoint base — a value already naming the full path, e.g. an OpenAI-compatible `…/v4/chat/completions`, is used verbatim), `key`, `model`, `timeout_ms` (the per-read idle on a silent response body; unset = unlimited — a slow prefill may run as long as the engine needs, and event liveness is the round's stream-silence watchdog — while dial, the request write, and the header wait stay bounded by their own constant), `context_tokens` (the window-preflight sizing knob, default 200000), `max_output_tokens`, `thinking`, plus the openai-face thinking knobs `reasoning_effort` (`low|medium|high|""`), `enable_thinking` (`true|false`, unset omits the field), and `chat_template_kwargs` (a map merged verbatim into the request body — the vLLM spelling, e.g. `enable_thinking: false`; refused when `type` is `anthropic`). `hands round` overrides them per call: `--reasoning-effort`, `--enable-thinking`, `--chat-template-kwarg k=v` (repeatable). Plus `context.import` (CLI names whose global context embeds read-only — `claude` today) and `run` (`warn_frac`). Unknown fields anywhere are load errors. Credentials can also ride per-request for module consumers (D2); the CLI takes them from this file.
 
+The openai-face sampler knobs ride only `hands round`'s `--sampler k=v` flag — repeatable, and a key repeated across flags is last-wins like `--chat-template-kwarg` — never the config file, which rejects sampler keys as unknown fields. The key set is closed: an unknown key, or a value that does not decode as the key's number type, is a launch error naming the key. A sampler flag set while `provider.type` is `anthropic` refuses to start. Unset knobs send nothing, and the serving provider applies its own baked defaults; a knob set to an explicit zero is still sent (`--sampler temperature=0`). Keys are the serving stack's own field names, verbatim:
+
+| key | type |
+| --- | --- |
+| `temperature` | float |
+| `top_p` | float |
+| `top_k` | int |
+| `min_p` | float |
+| `seed` | int |
+| `frequency_penalty` | float |
+| `presence_penalty` | float |
+| `repetition_penalty` | float |
+| `repetition_context_size` | int |
+| `no_repeat_ngram_size` | int |
+| `ngram_window` | int |
+| `xtc_probability` | float |
+| `xtc_threshold` | float |
+
 The §3.4 price table (`cost_source: price_table`) is an embedder capability — `hands.NewProvider`'s second argument; the CLI passes nil and runs `tokens_only` or `reported`. Set `HANDS_LOG=debug` for an operational stderr log at the seams the event stream cannot see (wire retries, the serve lifecycle); unset, hands logs nothing.
 
 ## Context and skills

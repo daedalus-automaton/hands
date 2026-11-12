@@ -131,8 +131,8 @@ func New(cfg config.Provider, prices Prices) (Provider, error) {
 	if cfg.Model == "" {
 		return nil, fmt.Errorf("provider: model is required")
 	}
-	if cfg.Type == "anthropic" && (cfg.ReasoningEffort != "" || cfg.EnableThinking != nil || len(cfg.ChatTemplateKwargs) > 0) {
-		return nil, fmt.Errorf("provider: reasoning_effort, enable_thinking, and chat_template_kwargs are openai-face knobs — unset them or switch type to openai")
+	if cfg.Type == "anthropic" && (cfg.ReasoningEffort != "" || cfg.EnableThinking != nil || len(cfg.ChatTemplateKwargs) > 0 || cfg.Sampler != (config.Sampler{})) {
+		return nil, fmt.Errorf("provider: reasoning_effort, enable_thinking, chat_template_kwargs, and the sampler knobs are openai-face knobs — unset them or switch type to openai")
 	}
 	w := wire{
 		cfg:    cfg,
