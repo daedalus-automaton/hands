@@ -330,6 +330,10 @@ Every branch uses the `<prefix>/<desc>` format: a short kebab-case prefix, a sla
 
 Versioning is automated, never hand-tagged: a GitHub Actions workflow assigns every release. The merged branch's finger prefix decides the bump — `pinky-finger` patches 0.0.x, `ring-finger` bumps 0.1.x, `index-finger` moves 1.0.x — and the workflow stamps the tag and release notes from the merged work. No version files in the repo, no manual `git tag`; the branch name is the semver intent and the workflow is its only executor.
 
+### D16 — Sampler knobs ride args only; unset means provider defaults
+
+The openai-face sampler knobs — `temperature`, `top_p`, `top_k`, `min_p`, `seed`, `frequency_penalty`, `presence_penalty`, `repetition_penalty`, `repetition_context_size`, `no_repeat_ngram_size`, `ngram_window`, `xtc_probability`, `xtc_threshold` — reach the request body only through `hands round` args: one repeatable `--sampler k=v` flag parsed into a typed struct over that closed key set (2026-11-12, Hugo). A set knob rides the body under its schema name, verbatim; an unset knob is omitted from the body entirely — never zero-filled — and the serving provider's own defaults stand. Unknown key or malformed value is a launch error naming it (args are local configuration; the §2.1 tolerant-decode rule is for provider responses, not for this). One wire only: sampler args set while the provider face is anthropic refuse at the meet-point (`provider.New`), the same rule the thinking knobs follow. No config-layer keys: the ruled surface is args-only, so §4's example gains nothing.
+
 ## 9. Out of scope
 
 Consumer-side concerns — how a caller adopts hands, what it retires when it does, supervision of the caller's own processes — belong to the consumer's own development flow, not to this design. This doc carries hands's design and its handoff only.

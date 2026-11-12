@@ -37,7 +37,7 @@ The maintainer named three operational surfaces for config: logging, db persiste
 
 ### 3.3 Args override config (decided, pattern exists)
 
-Flags keep winning over every layer, following the `applyOverrides` pattern already in round.go:132-164: an unset flag leaves the config value; a set flag replaces it. New config-backed flags join the same struct and fold, no parallel mechanism.
+Flags keep winning over every layer, following the `applyOverrides` pattern already in round.go:132-164: an unset flag leaves the config value; a set flag replaces it. New config-backed flags join the same struct and fold, no parallel mechanism. The sampler args (001 D16, ruled 2026-11-12) are the one new flag family with no config counterpart: `--sampler k=v` feeds the provider struct directly and gains no layered key — the same posture `--format` had before Q6, and deliberately kept: the ruled surface is args-only.
 
 ### 3.4 Strictness unchanged (decided)
 
