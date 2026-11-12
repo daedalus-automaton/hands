@@ -130,14 +130,13 @@ func TestEventPayloadOmittedWhenNil(t *testing.T) {
 
 func TestRequestJSONRoundTrip(t *testing.T) {
 	in := protocol.Request{
-		RoundID:       "round-7",
-		Session:       "018f6b2e-7c1d-7de0-9a4b-3f2c1d0e5a6b",
-		Worktree:      "/repo/worktree",
-		Prompt:        "fix the flaky test",
-		System:        []string{"be terse", "cite lines"},
-		Delivery:      protocol.DeliverySpec{Name: "deliver", Schema: json.RawMessage(`{"type":"object"}`)},
-		Budget:        protocol.BudgetSpec{MaxTokens: 100000},
-		RecoveryModel: "seat-model",
+		RoundID:  "round-7",
+		Session:  "018f6b2e-7c1d-7de0-9a4b-3f2c1d0e5a6b",
+		Worktree: "/repo/worktree",
+		Prompt:   "fix the flaky test",
+		System:   []string{"be terse", "cite lines"},
+		Delivery: protocol.DeliverySpec{Name: "deliver", Schema: json.RawMessage(`{"type":"object"}`)},
+		Budget:   protocol.BudgetSpec{MaxTokens: 100000},
 	}
 	data, err := json.Marshal(in)
 	if err != nil {
@@ -171,27 +170,6 @@ func TestRequestSystemOmittedWhenEmpty(t *testing.T) {
 	}
 	if strings.Contains(string(data), "system") {
 		t.Errorf("empty system list must be omitted, got %s", data)
-	}
-}
-
-// recovery_model rides the request's JSON under its snake_case name — the
-// serve face's start frame carries it as a plain protocol.Request — and is
-// omitted when unset: the seat is off by default on every face (R2, hands
-// owns no model identities; the id is caller wiring).
-func TestRequestRecoveryModelJSONShape(t *testing.T) {
-	data, err := json.Marshal(protocol.Request{RoundID: "r1", Prompt: "p", RecoveryModel: "seat-model"})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if !strings.Contains(string(data), `"recovery_model":"seat-model"`) {
-		t.Errorf("request JSON %s lost recovery_model", data)
-	}
-	data, err = json.Marshal(protocol.Request{RoundID: "r1", Prompt: "p"})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	if strings.Contains(string(data), "recovery_model") {
-		t.Errorf("unset recovery_model must be omitted, got %s", data)
 	}
 }
 

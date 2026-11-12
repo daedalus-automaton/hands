@@ -62,17 +62,15 @@ func cmdRound(args []string, resume string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	req := protocol.Request{
-		RoundID:       session.NewUUID(),
-		Session:       resume,
-		Worktree:      worktree,
-		Prompt:        prompt,
-		Delivery:      cliDelivery(),
-		RecoveryModel: overrides.recoveryModel,
+		RoundID:  session.NewUUID(),
+		Session:  resume,
+		Worktree: worktree,
+		Prompt:   prompt,
+		Delivery: cliDelivery(),
 	}
 	knobs := loop.Knobs{
 		WarnFrac: cfg.Run.WarnFrac,
 		Imports:  cfg.Context.Import,
-		Seat:     seatFactory(cfg.Provider),
 	}
 	extra, err := subagentExtras(p, store, knobs, worktree, req.RoundID)
 	if err != nil {
@@ -96,7 +94,6 @@ func parseRound(args []string) (prompt, format string, ov roundOverrides, err er
 	fs.StringVar(&ov.reasoningEffort, "reasoning-effort", "", "openai-face effort dial: low|medium|high (overrides the config file)")
 	fs.StringVar(&ov.enableThinking, "enable-thinking", "", "openai-face qwen thinking toggle: true|false (overrides the config file)")
 	fs.Var(&ov.templateKwargs, "chat-template-kwarg", "vLLM chat_template_kwargs entry k=v; repeatable")
-	fs.StringVar(&ov.recoveryModel, "recovery-model", "", "model of the recovery seat that transcribes a no-tool-call reply into a deliver call (empty = off)")
 	if err := fs.Parse(args); err != nil {
 		return "", "", ov, err
 	}
@@ -117,7 +114,6 @@ type roundOverrides struct {
 	reasoningEffort string
 	enableThinking  string // "true" | "false" | "" = leave the config value
 	templateKwargs  kwargArgs
-	recoveryModel   string
 }
 
 // kwargArgs accumulates repeated --chat-template-kwarg flags.
@@ -178,20 +174,10 @@ func cliDelivery() protocol.DeliverySpec {
   "required": ["summary"],
   "properties": {
     "summary": {"type": "string", "description": "What this round did and found, for the caller."},
-    "files_changed": {"type": "array", "items": {"type": "string"}, "description": "Worktree-relative paths this round created or edited."}
+    "files_changed": {"type": "array", "items": {"type": "string"}, "description": "Worktree-relative paths this round created or edited."},
+    "content": {"type": "string", "description": "The full deliverable this round produced, verbatim — the plan, the parsed output, the artifact text. Omit only when the round produced no deliverable beyond its work."}
   }
 }`),
-	}
-}
-
-// seatFactory is the CLI's seat wiring (loop.Knobs.Seat): the loaded
-// provider config with the seat's model in place — same wire face, same
-// knobs, a different model, which is the whole point of the recovery seat.
-func seatFactory(cfg config.Provider) func(string) (provider.Provider, error) {
-	return func(model string) (provider.Provider, error) {
-		seat := cfg
-		seat.Model = model
-		return provider.New(seat, nil)
 	}
 }
 

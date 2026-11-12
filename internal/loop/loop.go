@@ -38,26 +38,17 @@ const (
 	// the full text (§2.7 "tool_result (truncated)").
 	eventTextCap = 2000
 
-	// proseFloor is the substantive-prose floor of the recovery seat
-	// (deliver-recovery): a no-tool-call reply carrying at least this many
-	// trimmed runes once repeated lines and sentences are collapsed is
-	// content worth transcribing; anything shorter — empty, stuttering, a
-	// greedy loop dressing itself up to the floor with repetition — is
-	// genuinely stuck and takes the historical reminder strikes unchanged.
-	// ponytail: a fixed policy until a knob is actually needed.
-	proseFloor = 200
+	// streamSilence is the liveness interval (§2.8): a round emitting
+	// nothing past it is declared stuck. A dead stream and a slow prefill
+	// are indistinguishable at this boundary, so the value is a policy for
+	// their union: it clears the serving profile's documented healthy TTFT
+	// (prefill-bound rounds run 15+ min before the first event) and, with
+	// the wire's per-read idle unlimited by default (§2.1), stuck is the
+	// only default clock that catches byte-dead silence. ponytail: a
+	// fixed policy until a knob is actually needed — no config surface
+	// asks for one yet.
+	streamSilence = 20 * time.Minute
 )
-
-// streamSilence is the liveness interval (§2.8): a round emitting nothing
-// past it is declared stuck. A dead stream and a slow prefill are
-// indistinguishable at this boundary, so the value is a policy for their
-// union: it clears the serving profile's documented healthy TTFT
-// (prefill-bound rounds run 15+ min before the first event) and, with the
-// wire's per-read idle unlimited by default (§2.1), stuck is the only
-// default clock that catches byte-dead silence. ponytail: a fixed policy
-// until a knob is actually needed — no config surface asks for one yet.
-// A var so the test suite can shrink it.
-var streamSilence = 20 * time.Minute
 
 // closingWindow is the closing phase's delivery window (§2.5), armed at
 // the closing turn's first content-bearing stream event — not at
@@ -72,12 +63,6 @@ var closingWindow = 60 * time.Second
 type Knobs struct {
 	WarnFrac float64  // budget warning threshold; <=0 → DefaultWarnFrac
 	Imports  []string // context.import names for system assembly
-	// Seat builds the recovery seat's provider for a model id — the
-	// caller's wiring behind Request.RecoveryModel: the same wire face
-	// and knobs on a different model, the seat a no-tool-call prose turn
-	// is re-asked on. Nil means no seat is wired and the historical
-	// reminder path runs regardless of the request.
-	Seat func(model string) (provider.Provider, error)
 }
 
 // Store is the loop's view of the session store (§2.2): the three calls a

@@ -69,33 +69,95 @@ func (d *Delivery) Payload() (json.RawMessage, bool) {
 //     holding the JSON payload object, or one bare JSON string holding it;
 //   - raw args — any other bare JSON value, passed through.
 //
-// The delivery tool applies it to the model's arguments, and the loop's
-// recovery seat applies it to the seat's — one normalization for every
-// producer of delivery arguments. Unwrapping is deliberately narrow: only
-// a single-field object (or a bare string) whose value parses as a JSON
-// object unwraps, because a payload that legitimately embeds
-// JSON-in-a-string field is far rarer than the shape confusion it paper
-// over. A wrong guess degrades to a one-round schema correction (§2.6),
-// never to silence.
+// The delivery tool applies it to the model's arguments. Unwrapping is
+// deliberately narrow: only a single-field object (or a bare
+// string) whose value parses as a JSON object unwraps, because a payload
+// that legitimately embeds JSON-in-a-string field is far rarer than the
+// shape confusion it paper over. A wrong guess degrades to a one-round
+// schema correction (§2.6), never to silence.
+//
+// A payload object carrying `content` present but empty is normalized to
+// one without it: an empty string supplies no deliverable, so the field
+// is treated as absent — the payload rides without claiming one. The drop
+// applies after unwrapping too, so the payload object is normalized the
+// same however it arrived. A payload that loses the field re-marshals with
+// numbers decoded exactly (json.Number), so a large literal is never
+// rounded by the round-trip; untouched payloads pass through
+// byte-verbatim.
 func NormalizeDelivery(args json.RawMessage) (json.RawMessage, error) {
 	if len(bytes.TrimSpace(args)) == 0 {
 		return nil, fmt.Errorf("delivery is empty") // an empty delivery carries nothing
 	}
+	dec := json.NewDecoder(bytes.NewReader(args))
+	dec.UseNumber()
 	var v any
-	if err := json.Unmarshal(args, &v); err != nil {
+	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
+	out, obj := args, map[string]any(nil)
 	switch t := v.(type) {
 	case string:
-		return unwrapString(t)
+		s, err := unwrapString(t)
+		if err != nil {
+			return nil, err
+		}
+		out = s
 	case map[string]any:
 		if inner, ok := singleStringObject(t); ok {
-			return inner, nil
+			out = inner
+		} else {
+			obj = t // already decoded above — no re-parse, numbers exact
 		}
-		return args, nil
-	default:
-		return args, nil
 	}
+	if obj == nil {
+		obj, _ = decodeObject(out) // nil unless out is a JSON object
+	}
+	if obj != nil {
+		if cleaned, changed := dropEmptyContent(obj); changed {
+			out = cleaned
+		}
+	}
+	return out, nil
+}
+
+// decodeObject parses raw as a JSON object with exact numbers (UseNumber),
+// so a re-marshal never rounds a large literal; false for any other JSON
+// value or a parse failure.
+func decodeObject(raw json.RawMessage) (map[string]any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return nil, false
+	}
+	return obj, true
+}
+
+// dropEmptyContent removes a payload object's `content` field when it is
+// present but an empty string, re-marshaling only when something was
+// dropped — untouched payloads pass through byte-verbatim. A non-empty
+// or non-string `content` is the model's data and is never touched. The
+// map's values carry numbers as json.Number (decodeObject), so the
+// re-marshal reproduces every numeric literal exactly.
+func dropEmptyContent(t map[string]any) (json.RawMessage, bool) {
+	v, ok := t["content"]
+	if !ok {
+		return nil, false
+	}
+	if s, isStr := v.(string); !isStr || s != "" {
+		return nil, false
+	}
+	cleaned := make(map[string]any, len(t)-1)
+	for k, val := range t {
+		if k != "content" {
+			cleaned[k] = val
+		}
+	}
+	out, err := json.Marshal(cleaned)
+	if err != nil {
+		return nil, false
+	}
+	return out, true
 }
 
 // unwrapString handles bare-string arguments: JSON-in-string unwraps to its

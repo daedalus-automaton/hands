@@ -152,3 +152,36 @@ func TestDeliveryDefDefaultSchema(t *testing.T) {
 		t.Errorf("default delivery schema = %s, want the minimal object schema", schema)
 	}
 }
+
+// The optional `content` passthrough field: a non-empty content is the
+// deliverable itself and rides the payload verbatim; an absent one leaves
+// the payload untouched; a present-but-empty one is treated as absent —
+// it supplies no deliverable, so normalization drops the field rather
+// than let the payload claim one.
+func TestNormalizeDeliveryContent(t *testing.T) {
+	tests := []struct {
+		name string
+		args string
+		want string // the payload bytes after normalization
+	}{
+		{"content present", `{"summary": "did the thing", "content": "the full deliverable text"}`, `{"summary": "did the thing", "content": "the full deliverable text"}`},
+		{"content absent", `{"summary": "did the thing"}`, `{"summary": "did the thing"}`},
+		{"content present but empty is dropped", `{"summary": "did the thing", "content": ""}`, `{"summary":"did the thing"}`},
+		{"empty content alongside other fields", `{"a": 1, "content": "", "b": 2}`, `{"a":1,"b":2}`},
+		{"non-string content is the model's data", `{"content": 42}`, `{"content": 42}`},
+		{"empty content inside the wrapped shape", `{"payload": "{\"summary\": \"s\", \"content\": \"\"}"}`, `{"summary":"s"}`},
+		{"dropping content keeps big numbers exact", `{"content": "", "big": 12345678901234567890, "id": 9007199254740993}`, `{"big":12345678901234567890,"id":9007199254740993}`},
+		{"untouched payload with big numbers rides byte-verbatim", `{"id": 9007199254740993, "content": "kept"}`, `{"id": 9007199254740993, "content": "kept"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tools.NormalizeDelivery(json.RawMessage(tt.args))
+			if err != nil {
+				t.Fatalf("NormalizeDelivery(%s): %v", tt.args, err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("payload = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}

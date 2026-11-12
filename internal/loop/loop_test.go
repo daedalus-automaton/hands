@@ -100,7 +100,7 @@ func (f *fakeProvider) Stream(ctx context.Context, conv []protocol.Message, ts [
 	if turn.Wedged {
 		// A wedged stream: emits nothing, ignores its context, never
 		// closes on cancellation — the provider shape the direct kill
-		// case in a drain's select exists for. The late close is a
+		// watch in the drain's select exists for. The late close is a
 		// goroutine leak guard only; the context is deliberately not
 		// watched.
 		go func() {
@@ -343,6 +343,39 @@ func TestRunReadsThenDelivers(t *testing.T) {
 	}
 	if replay[3].Text == "" || !strings.Contains(replay[3].Text, "alpha line") {
 		t.Errorf("stored tool result %q lost the read's content", replay[3].Text)
+	}
+}
+
+// The delivery payload's optional `content` passthrough: the full
+// deliverable the model supplied rides the delivered event's payload
+// beside the summary — hands surfaces what the model wrote and never
+// interprets it.
+func TestRunDeliveredPayloadCarriesContent(t *testing.T) {
+	h := newHarness(t)
+	p := newFakeProvider(0, 0,
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c1", `{"summary": "done", "content": "the full deliverable text"}`)}},
+	)
+	req := testRequest(h.worktree, "work")
+	res := runRound(h, nil, p, req, Knobs{})
+
+	assertStream(t, res, req.RoundID)
+	term := terminalOf(t, res)
+	if term.Kind != protocol.EventDelivered {
+		t.Fatalf("terminal %s with error %v, want delivered", term.Kind, res.err)
+	}
+	payload, ok := term.Payload.(protocol.DeliveredPayload)
+	if !ok {
+		t.Fatalf("delivered payload %#v, want protocol.DeliveredPayload", term.Payload)
+	}
+	var v struct {
+		Summary string `json:"summary"`
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(payload.Payload, &v); err != nil {
+		t.Fatalf("delivered payload %s is not JSON: %v", payload.Payload, err)
+	}
+	if v.Summary != "done" || v.Content != "the full deliverable text" {
+		t.Errorf("delivered payload %s, want summary and content carried through", payload.Payload)
 	}
 }
 
@@ -797,6 +830,39 @@ func TestRunUnsetBudgetNeverBrakes(t *testing.T) {
 func TestRunKilledWhileStreamSilent(t *testing.T) {
 	h := newHarness(t)
 	p := newFakeProvider(0, 0, fakeTurn{Block: true})
+	req := testRequest(h.worktree, "work")
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	res := runRound(h, ctx, p, req, Knobs{})
+
+	assertStream(t, res, req.RoundID)
+	term := terminalOf(t, res)
+	if term.Kind != protocol.EventFailed {
+		t.Fatalf("terminal %s, want failed", term.Kind)
+	}
+	payload := failedPayload(t, term)
+	if payload.Class != protocol.ClassKilled {
+		t.Fatalf("failure class %q, want killed", payload.Class)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("cancellation took %s to surface", elapsed)
+	}
+	if res.err == nil || !errors.Is(res.err, context.Canceled) {
+		t.Errorf("error %v does not carry the cancellation", res.err)
+	}
+}
+
+// A Provider is free to ignore its context and never close its channel —
+// the kill is also watched directly in the drain's select, so a wedged
+// stream still ends the round declared killed promptly, never wedged
+// (§2.8).
+func TestRunKilledWithWedgedStream(t *testing.T) {
+	h := newHarness(t)
+	p := newFakeProvider(0, 0, fakeTurn{Wedged: true})
 	req := testRequest(h.worktree, "work")
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
