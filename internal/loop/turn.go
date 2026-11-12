@@ -185,6 +185,12 @@ func (r *runner) settleAssistant(text string, calls []protocol.ToolCall) error {
 		return nil
 	}
 	if text != "" {
+		// A degenerate repetition tail is cropped at this one boundary
+		// (ruled D1: crop at persist) — the caller's event, the store row,
+		// and every later request take the trimmed form from this cut.
+		if hit, ok := detectRepeat(text); ok {
+			text = cropRepeat(text, hit)
+		}
 		// The settled reply crosses to the caller here, before the no-tool
 		// accounting runs on it — a reply without a tool call is exactly
 		// the turn whose output would otherwise strand in the store.

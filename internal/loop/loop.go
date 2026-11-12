@@ -1,5 +1,6 @@
 // Package loop is the conversation loop — the whole agent (§2.4–§2.8,
-// step 8): budgets and brakes, the pruning projection, window preflight,
+// step 8): budgets and brakes, the pruning projection, repetition-tail
+// cropping, window preflight,
 // livelock, the stalled strike cap, no-tool tolerance, delivery validation
 // with one free correction, the closing phase on a non-cancellable
 // context, cooperative cancellation, stream-silence liveness, and the

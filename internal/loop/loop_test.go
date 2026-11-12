@@ -521,7 +521,9 @@ func TestRunReplyTextCrossesToTheCaller(t *testing.T) {
 // tools, not just a no-tool reply.
 func TestRunReplyTextIsVerbatimAndUncapped(t *testing.T) {
 	h := newHarness(t)
-	big := strings.Repeat("word ", 800) // 4000 runes, past the tool_result event cap
+	// Varied words, not one repeated: past the tool_result event cap, yet
+	// healthy — only a looping reply takes the repetition cropper's cut.
+	big := uniqueWords(0, 800)
 	p := newFakeProvider(0, 0,
 		fakeTurn{Text: big, Calls: []protocol.ToolCall{toolCall("c1", "read", `{"path": "notes.txt"}`)}},
 		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c2", `{"summary": "done"}`)}},
