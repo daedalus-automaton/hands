@@ -64,15 +64,31 @@ func e2eHome(t *testing.T) string {
 
 func writeE2EConfig(t *testing.T, url string) {
 	t.Helper()
+	writeE2EProviderConfig(t, "anthropic", url)
+}
+
+// writeE2EProviderConfig writes the config file for one wire face.
+func writeE2EProviderConfig(t *testing.T, face, url string) {
+	t.Helper()
 	home, _ := os.UserHomeDir()
 	dir := filepath.Join(home, ".config", "hands")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	cfg := "provider:\n  type: anthropic\n  url: " + url + "\n  key: k-test\n  model: m-test\n"
+	cfg := "provider:\n  type: " + face + "\n  url: " + url + "\n  key: k-test\n  model: m-test\n"
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(cfg), 0o600); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// sseOpenAIDeliverReply is the smallest openai-face stream that closes a
+// round: one complete deliver call, the finish, usage, and [DONE].
+func sseOpenAIDeliverReply() string {
+	ev := func(data string) string { return "data: " + data + "\n\n" }
+	return ev(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"t1","function":{"name":"deliver","arguments":"{\"summary\": \"done\"}"}}]}}]}`) +
+		ev(`{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}`) +
+		ev(`{"usage":{"prompt_tokens":6,"completion_tokens":2}}`) +
+		ev("[DONE]")
 }
 
 func storedSessions(t *testing.T) []session.SessionRow {
@@ -292,6 +308,9 @@ func TestApplyOverrides(t *testing.T) {
 		if got := p.ChatTemplateKwargs["num_beams"]; got != 4 {
 			t.Errorf("num_beams = %#v, want the config's untouched 4", got)
 		}
+		if !reflect.DeepEqual(p.Sampler, config.Sampler{}) {
+			t.Errorf("sampler = %+v, want the zero set with no --sampler flags", p.Sampler)
+		}
 	})
 
 	t.Run("kwarg values decode as JSON when they parse", func(t *testing.T) {
@@ -347,4 +366,150 @@ func TestApplyOverrides(t *testing.T) {
 			t.Errorf("enable-thinking maybe: err %v, want the true/false refusal", err)
 		}
 	})
+
+	// The sampler knobs (§4, D1): the key set is closed and each key folds
+	// into its own typed slot — a one-field want doubles as the misroute
+	// guard, since any sibling slot set means the switch crossed wires.
+	t.Run("sampler flags fold into the typed knobs", func(t *testing.T) {
+		tests := []struct {
+			flag string
+			want config.Sampler
+		}{
+			{"temperature=0.7", config.Sampler{Temperature: f64(0.7)}},
+			{"top_p=0.95", config.Sampler{TopP: f64(0.95)}},
+			{"top_k=40", config.Sampler{TopK: i64(40)}},
+			{"min_p=0.05", config.Sampler{MinP: f64(0.05)}},
+			{"seed=42", config.Sampler{Seed: i64(42)}},
+			{"frequency_penalty=0.5", config.Sampler{FrequencyPenalty: f64(0.5)}},
+			{"presence_penalty=0.2", config.Sampler{PresencePenalty: f64(0.2)}},
+			{"repetition_penalty=1.1", config.Sampler{RepetitionPenalty: f64(1.1)}},
+			{"repetition_context_size=512", config.Sampler{RepetitionContextSize: i64(512)}},
+			{"no_repeat_ngram_size=8", config.Sampler{NoRepeatNgramSize: i64(8)}},
+			{"ngram_window=128", config.Sampler{NgramWindow: i64(128)}},
+			{"xtc_probability=0.3", config.Sampler{XTCProbability: f64(0.3)}},
+			{"xtc_threshold=0.1", config.Sampler{XTCThreshold: f64(0.1)}},
+		}
+		for _, tt := range tests {
+			p := &config.Provider{Type: "openai"}
+			if err := applyOverrides(p, roundOverrides{sampler: kwargArgs{tt.flag}}); err != nil {
+				t.Fatalf("--sampler %s: %v", tt.flag, err)
+			}
+			if !reflect.DeepEqual(p.Sampler, tt.want) {
+				t.Errorf("--sampler %s folded to %+v, want %+v", tt.flag, p.Sampler, tt.want)
+			}
+		}
+	})
+
+	t.Run("repeated sampler keys: last flag wins", func(t *testing.T) {
+		p := &config.Provider{Type: "openai"}
+		if err := applyOverrides(p, roundOverrides{sampler: kwargArgs{"temperature=1", "temperature=0.3"}}); err != nil {
+			t.Fatalf("applyOverrides: %v", err)
+		}
+		if p.Sampler.Temperature == nil || *p.Sampler.Temperature != 0.3 {
+			t.Errorf("temperature = %v, want the last flag's 0.3", p.Sampler.Temperature)
+		}
+	})
+
+	// A knob set to an explicit zero is a set knob (§4): the pointer stays
+	// non-nil so the request carries temperature=0, never the provider's
+	// baked default.
+	t.Run("an explicit zero stays set", func(t *testing.T) {
+		p := &config.Provider{Type: "openai"}
+		if err := applyOverrides(p, roundOverrides{sampler: kwargArgs{"temperature=0", "seed=0"}}); err != nil {
+			t.Fatalf("applyOverrides: %v", err)
+		}
+		if p.Sampler.Temperature == nil || *p.Sampler.Temperature != 0 {
+			t.Errorf("temperature = %v, want a set explicit zero", p.Sampler.Temperature)
+		}
+		if p.Sampler.Seed == nil || *p.Sampler.Seed != 0 {
+			t.Errorf("seed = %v, want a set explicit zero", p.Sampler.Seed)
+		}
+	})
+
+	// Malformed sampler args fail the launch (D2): an unknown key, a value
+	// outside the knob's number type, and a non-finite float all name the
+	// knob in the error.
+	t.Run("malformed sampler args are refused", func(t *testing.T) {
+		tests := []struct{ name, kv, want string }{
+			{"unknown knob", "top_p_pool=1", `top_p_pool`},
+			{"float knob given a non-number", "temperature=hot", "temperature"},
+			{"int knob given a non-integer", "seed=42.5", "seed"},
+			{"NaN", "temperature=NaN", "temperature"},
+			{"Inf", "temperature=-Inf", "temperature"},
+			{"missing value", "temperature", "temperature"},
+			{"empty key", "=0.7", "=0.7"},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				p := &config.Provider{Type: "openai"}
+				err := applyOverrides(p, roundOverrides{sampler: kwargArgs{tt.kv}})
+				if err == nil || !strings.Contains(err.Error(), tt.want) {
+					t.Errorf("--sampler %s: err %v, want a launch refusal naming %q", tt.kv, err, tt.want)
+				}
+			})
+		}
+	})
+}
+
+func f64(v float64) *float64 { return &v }
+
+func i64(v int) *int { return &v }
+
+// The sampler knobs ride from the round flags through the fold into the
+// openai request body (§4, D1): the recorded wire request carries the set
+// knobs under the serving stack's own names, and the round completes.
+func TestCLIRoundSamplerKnobsReachTheWire(t *testing.T) {
+	e2eHome(t)
+	var mu sync.Mutex
+	var body string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		body = string(b)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sseOpenAIDeliverReply())
+	}))
+	defer srv.Close()
+	writeE2EProviderConfig(t, "openai", srv.URL)
+
+	stdout, stderr, err := capture(t, func() error {
+		return run([]string{"round", "--sampler", "temperature=0.7", "--sampler", "top_k=40", "--sampler", "seed=42", "build", "the", "thing"})
+	})
+	if err != nil {
+		t.Fatalf("hands round: %v\nstderr: %s", err, stderr)
+	}
+	if !strings.Contains(stdout, `"summary"`) {
+		t.Errorf("stdout %q lost the delivery payload", stdout)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	var req map[string]any
+	if err := json.Unmarshal([]byte(body), &req); err != nil {
+		t.Fatalf("request body is not JSON: %v\n%s", err, body)
+	}
+	for key, want := range map[string]any{"temperature": 0.7, "top_k": float64(40), "seed": float64(42)} {
+		if got := req[key]; got != want {
+			t.Errorf("request %s = %#v, want %v", key, got, want)
+		}
+	}
+}
+
+// A sampler flag on the anthropic face refuses to start (§4): the launch
+// fails where every path meets — provider.New — before anything reaches
+// the wire.
+func TestCLIRoundSamplerOnAnthropicRefuses(t *testing.T) {
+	e2eHome(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("a sampler-flagged anthropic round reached the wire")
+	}))
+	defer srv.Close()
+	writeE2EConfig(t, srv.URL)
+
+	_, _, err := capture(t, func() error {
+		return run([]string{"round", "--sampler", "temperature=0.7", "build", "the", "thing"})
+	})
+	if err == nil || !strings.Contains(err.Error(), "openai-face") {
+		t.Fatalf("sampler flag on the anthropic face: err %v, want the openai-face refusal", err)
+	}
 }

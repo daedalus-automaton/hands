@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -86,7 +88,7 @@ func cmdRound(args []string, resume string) error {
 
 // parseRound parses round's flags and resolves the prompt: the remaining
 // words, the -f file, or piped stdin, a validated --format, and the
-// thinking-knob overrides (§4).
+// thinking-knob and sampler overrides (§4).
 func parseRound(args []string) (prompt, format string, ov roundOverrides, err error) {
 	fs := flag.NewFlagSet("round", flag.ContinueOnError)
 	promptFile := fs.String("f", "", "read the task prompt from this file")
@@ -94,6 +96,7 @@ func parseRound(args []string) (prompt, format string, ov roundOverrides, err er
 	fs.StringVar(&ov.reasoningEffort, "reasoning-effort", "", "openai-face effort dial: low|medium|high (overrides the config file)")
 	fs.StringVar(&ov.enableThinking, "enable-thinking", "", "openai-face qwen thinking toggle: true|false (overrides the config file)")
 	fs.Var(&ov.templateKwargs, "chat-template-kwarg", "vLLM chat_template_kwargs entry k=v; repeatable")
+	fs.Var(&ov.sampler, "sampler", "openai-face sampler knob k=v; repeatable")
 	if err := fs.Parse(args); err != nil {
 		return "", "", ov, err
 	}
@@ -108,15 +111,17 @@ func parseRound(args []string) (prompt, format string, ov roundOverrides, err er
 	return prompt, *formatPtr, ov, nil
 }
 
-// roundOverrides carries the CLI's thinking-knob flags: set ones override
-// the config file's provider values.
+// roundOverrides carries the CLI's thinking-knob and sampler flags: set
+// ones override the config file's provider values.
 type roundOverrides struct {
 	reasoningEffort string
 	enableThinking  string // "true" | "false" | "" = leave the config value
 	templateKwargs  kwargArgs
+	sampler         kwargArgs
 }
 
-// kwargArgs accumulates repeated --chat-template-kwarg flags.
+// kwargArgs accumulates repeated k=v flags (--chat-template-kwarg,
+// --sampler).
 type kwargArgs []string
 
 func (k *kwargArgs) String() string { return strings.Join(*k, ", ") }
@@ -160,6 +165,78 @@ func applyOverrides(p *config.Provider, ov roundOverrides) error {
 			p.ChatTemplateKwargs[k] = decoded
 		}
 	}
+	for _, kv := range ov.sampler {
+		if err := setSampler(&p.Sampler, kv); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// setSampler folds one --sampler k=v pair into the typed knobs. The key
+// set is closed: an unknown knob is a launch error naming it (D2), never
+// a silent drop, and the value must decode as the knob's own number type
+// — a malformed value fails the launch naming flag and knob. Repeated
+// keys: last flag wins, mirroring --chat-template-kwarg.
+func setSampler(s *config.Sampler, kv string) error {
+	k, v, ok := strings.Cut(kv, "=")
+	if !ok || k == "" {
+		return fmt.Errorf("--sampler must be k=v, got %q", kv)
+	}
+	switch k {
+	case "temperature":
+		return setSamplerFloat(&s.Temperature, k, v)
+	case "top_p":
+		return setSamplerFloat(&s.TopP, k, v)
+	case "top_k":
+		return setSamplerInt(&s.TopK, k, v)
+	case "min_p":
+		return setSamplerFloat(&s.MinP, k, v)
+	case "seed":
+		return setSamplerInt(&s.Seed, k, v)
+	case "frequency_penalty":
+		return setSamplerFloat(&s.FrequencyPenalty, k, v)
+	case "presence_penalty":
+		return setSamplerFloat(&s.PresencePenalty, k, v)
+	case "repetition_penalty":
+		return setSamplerFloat(&s.RepetitionPenalty, k, v)
+	case "repetition_context_size":
+		return setSamplerInt(&s.RepetitionContextSize, k, v)
+	case "no_repeat_ngram_size":
+		return setSamplerInt(&s.NoRepeatNgramSize, k, v)
+	case "ngram_window":
+		return setSamplerInt(&s.NgramWindow, k, v)
+	case "xtc_probability":
+		return setSamplerFloat(&s.XTCProbability, k, v)
+	case "xtc_threshold":
+		return setSamplerFloat(&s.XTCThreshold, k, v)
+	default:
+		return fmt.Errorf("--sampler: unknown knob %q", k)
+	}
+}
+
+// setSamplerFloat decodes one float knob into its slot; NaN and Inf are
+// rejected at launch rather than poisoning every request's JSON encode
+// mid-round.
+func setSamplerFloat(dst **float64, k, v string) error {
+	n, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		return fmt.Errorf("--sampler %s: %v", k, err)
+	}
+	if math.IsNaN(n) || math.IsInf(n, 0) {
+		return fmt.Errorf("--sampler %s: must be a finite number, got %q", k, v)
+	}
+	*dst = &n
+	return nil
+}
+
+// setSamplerInt decodes one int knob into its slot.
+func setSamplerInt(dst **int, k, v string) error {
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fmt.Errorf("--sampler %s: %v", k, err)
+	}
+	*dst = &n
 	return nil
 }
 

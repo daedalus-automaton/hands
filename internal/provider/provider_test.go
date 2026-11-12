@@ -125,6 +125,7 @@ func TestNewRefusesOpenAIFaceKnobsOnAnthropic(t *testing.T) {
 		{"reasoning_effort", func(c *config.Provider) { c.ReasoningEffort = "high" }},
 		{"enable_thinking", func(c *config.Provider) { c.EnableThinking = &f }},
 		{"chat_template_kwargs", func(c *config.Provider) { c.ChatTemplateKwargs = map[string]any{"k": "v"} }},
+		{"sampler knobs", func(c *config.Provider) { v := 0.7; c.Sampler = config.Sampler{Temperature: &v} }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

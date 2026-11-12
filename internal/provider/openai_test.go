@@ -674,6 +674,78 @@ func TestOpenAINonSSE200(t *testing.T) {
 	}
 }
 
+// The sampler knobs ride the request under the serving stack's own field
+// names (§4, D1): set ones appear even at an explicit zero, and unset ones
+// keep the default request free of every sampler key.
+func TestOpenAISamplerKnobs(t *testing.T) {
+	t.Run("set knobs ride, explicit zeros included", func(t *testing.T) {
+		rec := roundTrip(t, openaiCfg(func(c *config.Provider) {
+			c.Sampler = config.Sampler{
+				Temperature:           fptr(0),
+				TopP:                  fptr(0.95),
+				TopK:                  iptr(40),
+				MinP:                  fptr(0.05),
+				Seed:                  iptr(0),
+				FrequencyPenalty:      fptr(0.5),
+				PresencePenalty:       fptr(0.2),
+				RepetitionPenalty:     fptr(1.1),
+				RepetitionContextSize: iptr(512),
+				NoRepeatNgramSize:     iptr(8),
+				NgramWindow:           iptr(128),
+				XTCProbability:        fptr(0.3),
+				XTCThreshold:          fptr(0.1),
+			}
+		}), "data: [DONE]\n\n", []protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+		var req map[string]any
+		mustDecode(t, rec.body, &req)
+		want := map[string]any{
+			"temperature":             float64(0), // an explicit zero still sends
+			"top_p":                   0.95,
+			"top_k":                   float64(40),
+			"min_p":                   0.05,
+			"seed":                    float64(0),
+			"frequency_penalty":       0.5,
+			"presence_penalty":        0.2,
+			"repetition_penalty":      1.1,
+			"repetition_context_size": float64(512),
+			"no_repeat_ngram_size":    float64(8),
+			"ngram_window":            float64(128),
+			"xtc_probability":         0.3,
+			"xtc_threshold":           0.1,
+		}
+		for key, wantVal := range want {
+			got, ok := req[key]
+			if !ok {
+				t.Errorf("set knob %q is missing from the request body", key)
+				continue
+			}
+			if got != wantVal {
+				t.Errorf("knob %q = %#v, want %#v", key, got, wantVal)
+			}
+		}
+	})
+
+	t.Run("defaults omit every sampler key", func(t *testing.T) {
+		rec := roundTrip(t, openaiCfg(nil), "data: [DONE]\n\n",
+			[]protocol.Message{{Kind: protocol.MessageUser, Text: "hi"}}, nil, "")
+		var raw map[string]json.RawMessage
+		mustDecode(t, rec.body, &raw)
+		for _, key := range []string{
+			"temperature", "top_p", "top_k", "min_p", "seed", "frequency_penalty",
+			"presence_penalty", "repetition_penalty", "repetition_context_size",
+			"no_repeat_ngram_size", "ngram_window", "xtc_probability", "xtc_threshold",
+		} {
+			if _, ok := raw[key]; ok {
+				t.Errorf("key %q sent with the knob unset, want the provider's baked default to apply", key)
+			}
+		}
+	})
+}
+
+func fptr(v float64) *float64 { return &v }
+
+func iptr(v int) *int { return &v }
+
 // startOpenAI builds an openai Provider whose server answers every request
 // with body as SSE.
 func startOpenAI(t *testing.T, body string) (Provider, *httptest.Server) {

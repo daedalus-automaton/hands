@@ -185,6 +185,7 @@ func TestLoadRejectsUnknownFields(t *testing.T) {
 	}{
 		{"unknown top-level field", "provider:\n  type: anthropic\nroles:\n  dev: x\n"},
 		{"unknown provider knob", "provider:\n  type: anthropic\n  known_goats: 1\n"},
+		{"sampler block", "provider:\n  type: openai\n  sampler:\n    temperature: 0.7\n"},
 		{"unknown run knob", "provider:\n  type: anthropic\nrun:\n  parallel: 4\n"},
 		{"unknown context knob", "provider:\n  type: anthropic\ncontext:\n  depth: 3\n"},
 		{"pruned serve block", "provider:\n  type: anthropic\nserve:\n  addr: :8080\n"},
