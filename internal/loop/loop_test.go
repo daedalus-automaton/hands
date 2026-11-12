@@ -580,6 +580,107 @@ func TestRunLivelockIgnoresFailingCalls(t *testing.T) {
 	}
 }
 
+// Ten consecutive failed or refused calls strike the round out declared
+// stalled (§2.6): a regenerated failing call — new args every turn —
+// escapes the byte-identical livelock brake, so the failed-run cap is the
+// only bound on that shape.
+func TestRunStalledAfterTenConsecutiveFailedCalls(t *testing.T) {
+	h := newHarness(t)
+	turns := make([]fakeTurn, 0, failCap+1)
+	for i := 1; i <= failCap-1; i++ {
+		turns = append(turns, fakeTurn{Calls: []protocol.ToolCall{
+			toolCall(fmt.Sprintf("f%d", i), "read", fmt.Sprintf(`{"path": "absent-%d.txt"}`, i)),
+		}})
+	}
+	// The run's last strike is a refusal, not an error: both prefixes of
+	// the closed result vocabulary count as a failed call.
+	turns = append(turns, fakeTurn{Calls: []protocol.ToolCall{
+		toolCall("fx", "read", `{"path": ".env"}`),
+	}})
+	turns = append(turns, fakeTurn{Calls: []protocol.ToolCall{deliverCall("cd", `{"summary": "never reached"}`)}})
+	p := newFakeProvider(0, 0, turns...)
+	req := testRequest(h.worktree, "try and retry")
+	res := runRound(h, nil, p, req, Knobs{})
+
+	assertStream(t, res, req.RoundID)
+	term := terminalOf(t, res)
+	if term.Kind != protocol.EventFailed {
+		t.Fatalf("terminal %s, want failed", term.Kind)
+	}
+	payload := failedPayload(t, term)
+	if payload.Class != protocol.ClassStalled {
+		t.Fatalf("failure class %q, want stalled", payload.Class)
+	}
+	if !strings.Contains(payload.Reason, fmt.Sprintf("%d tool calls in a row all failed", failCap)) {
+		t.Errorf("reason %q does not name the failed run", payload.Reason)
+	}
+	if res.err == nil || !errors.Is(res.err, protocol.ErrTerminal) {
+		t.Errorf("error %v does not carry protocol.ErrTerminal", res.err)
+	}
+	want := []string{"started"}
+	for i := 0; i < failCap; i++ {
+		want = append(want, "tool_call", "tool_result")
+	}
+	wantKinds(t, res, append(want, "failed")...)
+	if got := len(p.recorded()); got != failCap {
+		t.Errorf("%d requests hit the wire, want the cap to stop it at %d", got, failCap)
+	}
+}
+
+// Any success resets the failed run: a round that finds its footing after
+// near-cap failures still delivers (§2.6).
+func TestRunSuccessResetsStalledRun(t *testing.T) {
+	h := newHarness(t)
+	turns := make([]fakeTurn, 0, failCap+2)
+	for i := 1; i <= failCap-1; i++ {
+		turns = append(turns, fakeTurn{Calls: []protocol.ToolCall{
+			toolCall(fmt.Sprintf("f%d", i), "read", fmt.Sprintf(`{"path": "absent-%d.txt"}`, i)),
+		}})
+	}
+	turns = append(turns, fakeTurn{Calls: []protocol.ToolCall{toolCall("ok", "read", `{"path": "notes.txt"}`)}})
+	// Without the reset this failing call is strike failCap.
+	turns = append(turns, fakeTurn{Calls: []protocol.ToolCall{
+		toolCall("fx", "read", `{"path": "absent-after-success.txt"}`),
+	}})
+	turns = append(turns, fakeTurn{Calls: []protocol.ToolCall{deliverCall("cd", `{"summary": "got there"}`)}})
+	p := newFakeProvider(0, 0, turns...)
+	req := testRequest(h.worktree, "keep going")
+	res := runRound(h, nil, p, req, Knobs{})
+
+	assertStream(t, res, req.RoundID)
+	term := terminalOf(t, res)
+	if term.Kind != protocol.EventDelivered {
+		t.Fatalf("terminal %s (err %v), want delivered — the success ended the failed run", term.Kind, res.err)
+	}
+}
+
+// A call-free turn also ends a failed run (§2.6): the tolerance reminder's
+// turn resets the strike count, so the next failing call starts fresh.
+func TestRunCallFreeTurnResetsStalledRun(t *testing.T) {
+	h := newHarness(t)
+	turns := make([]fakeTurn, 0, failCap+3)
+	for i := 1; i <= failCap-1; i++ {
+		turns = append(turns, fakeTurn{Calls: []protocol.ToolCall{
+			toolCall(fmt.Sprintf("f%d", i), "read", fmt.Sprintf(`{"path": "absent-%d.txt"}`, i)),
+		}})
+	}
+	turns = append(turns, fakeTurn{Text: "let me reconsider"})
+	// Without the reset this failing call is strike failCap.
+	turns = append(turns, fakeTurn{Calls: []protocol.ToolCall{
+		toolCall("fx", "read", `{"path": "absent-after-pause.txt"}`),
+	}})
+	turns = append(turns, fakeTurn{Calls: []protocol.ToolCall{deliverCall("cd", `{"summary": "recovered"}`)}})
+	p := newFakeProvider(0, 0, turns...)
+	req := testRequest(h.worktree, "think then act")
+	res := runRound(h, nil, p, req, Knobs{})
+
+	assertStream(t, res, req.RoundID)
+	term := terminalOf(t, res)
+	if term.Kind != protocol.EventDelivered {
+		t.Fatalf("terminal %s (err %v), want delivered — the call-free turn ended the failed run", term.Kind, res.err)
+	}
+}
+
 // An unknown tool name is result text, not a program error: the round
 // carries on and can still deliver (§2.3).
 func TestRunUnknownToolCallIsResultText(t *testing.T) {

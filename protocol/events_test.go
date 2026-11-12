@@ -55,6 +55,7 @@ func TestClassConstants(t *testing.T) {
 		protocol.ClassBudget:        "budget",
 		protocol.ClassStuck:         "stuck",
 		protocol.ClassDelivery:      "delivery-invalid",
+		protocol.ClassStalled:       "stalled",
 	}
 	seen := map[string]bool{}
 	for constant, wantValue := range want {

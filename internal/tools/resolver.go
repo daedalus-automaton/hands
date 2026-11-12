@@ -184,8 +184,9 @@ func (r *Resolver) ResolveRead(p string) (string, error) {
 
 // ResolveCreate jails the path of a file a tool may create: the deepest
 // existing ancestor is symlink-resolved and jailed, and the remaining
-// components kept under the lexical rules. The immediate parent must exist —
-// create-file means file creation, not directory creation.
+// components kept under the lexical rules. Missing directories under that
+// ancestor are not a refusal — write creates them; the jail is decided
+// here, the creation at the write site.
 func (r *Resolver) ResolveCreate(p string) (string, error) {
 	rel, err := r.lexical(p)
 	if err != nil {
@@ -195,14 +196,21 @@ func (r *Resolver) ResolveCreate(p string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(full); err == nil {
 		return r.resolved(resolved)
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(full))
-	if err != nil {
-		return "", fmt.Errorf("parent directory of %s does not exist", p)
+	// The file is new. Walk up to the deepest ancestor that exists — the
+	// only place a symlink can turn the path — resolve and jail it, then
+	// rejoin the missing components under the lexical rules. The root
+	// itself always resolves, so the walk terminates.
+	dir := filepath.Dir(full)
+	for {
+		parent, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			if _, err := r.resolved(parent); err != nil {
+				return "", err
+			}
+			return filepath.Join(parent, strings.TrimPrefix(full, dir+string(filepath.Separator))), nil
+		}
+		dir = filepath.Dir(dir)
 	}
-	if _, err := r.resolved(parent); err != nil {
-		return "", err
-	}
-	return filepath.Join(parent, filepath.Base(full)), nil
 }
 
 // lexical enforces the path-form rules that hold before the filesystem is
