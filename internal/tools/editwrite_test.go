@@ -138,6 +138,32 @@ func TestWriteCreatesInExistingSubdirectory(t *testing.T) {
 	}
 }
 
+// Missing parent directories are not a refusal — write creates them, at
+// any depth (§2.3: the jail is decided at resolve, the creation at write).
+func TestWriteCreatesMissingParentDirectories(t *testing.T) {
+	w := newTool(t, "write")
+
+	if got := w.call(`{"path": "deep/nested/leaf.txt", "content": "buried"}`); got != "wrote deep/nested/leaf.txt (6 bytes)" {
+		t.Errorf("write under missing dirs result = %q", got)
+	}
+	b, err := os.ReadFile(w.root + "/deep/nested/leaf.txt")
+	if err != nil || string(b) != "buried" {
+		t.Errorf("file after write = %q (err %v), want the content at the nested path", b, err)
+	}
+	if info, err := os.Stat(w.root + "/deep/nested"); err != nil || !info.IsDir() {
+		t.Errorf("missing parents not created as directories (err %v)", err)
+	}
+
+	// The same path again is an ordinary wholesale replacement of the file
+	// that the first write created — the directories already exist.
+	if got := w.call(`{"path": "deep/nested/leaf.txt", "content": "reburied"}`); got != "wrote deep/nested/leaf.txt (8 bytes)" {
+		t.Errorf("rewrite result = %q", got)
+	}
+	if b, err := os.ReadFile(w.root + "/deep/nested/leaf.txt"); err != nil || string(b) != "reburied" {
+		t.Errorf("file after rewrite = %q (err %v), want the replacement", b, err)
+	}
+}
+
 func TestWriteRefusalsAndErrors(t *testing.T) {
 	w := newTool(t, "write")
 	w.dir("adir")
@@ -148,7 +174,6 @@ func TestWriteRefusalsAndErrors(t *testing.T) {
 		args string
 		want string
 	}{
-		{"missing parent", `{"path": "no/such/dir/f.txt", "content": "x"}`, "error: parent directory of no/such/dir/f.txt does not exist"},
 		{"oversized content", `{"path": "big.txt", "content": "` + strings.Repeat("a", 1<<20+1) + `"}`, "refused (oversized): content is 1048577 bytes"},
 		{"target is a directory", `{"path": "adir", "content": "x"}`, "refused (non-regular): adir exists and is not a regular file"},
 		{"secret path", `{"path": ".env", "content": "x"}`, "refused (secret-file):"},

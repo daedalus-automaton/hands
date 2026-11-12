@@ -13,8 +13,9 @@ import (
 )
 
 // Tool-side behavior (§2.3, §2.5, §2.6): execution, refusal-aware
-// livelock detection, delivery validation with one free correction, the
-// notebook re-injection, and the no-tool-call tolerance.
+// livelock detection, the stalled strike cap, delivery validation with one
+// free correction, the notebook re-injection, and the no-tool-call
+// tolerance.
 
 // runCalls executes one turn's tool calls in order. The delivery call is
 // the round's possible exit; the rest record results and may trip the
@@ -68,6 +69,9 @@ func (r *runner) execute(call protocol.ToolCall) (string, *protocol.Event, error
 		payload.Truncated = true
 	}
 	r.emit(r.event(protocol.EventToolResult, payload))
+	if term, serr := r.stalled(call, result); term != nil || serr != nil {
+		return "", term, serr
+	}
 	if call.Name != r.deliverName {
 		if term, lerr := r.livelock(call, result); term != nil || lerr != nil {
 			return "", term, lerr
@@ -96,7 +100,8 @@ func (r *runner) invoke(call protocol.ToolCall) string {
 // livelock hashes the normalized call (§2.4) and kills the round on the
 // third identical successful call in a row — stream liveness proves
 // nothing about progress (§7). Refusals and errors break the pattern:
-// a failing call is not a livelock, it is the model being told why.
+// a failing call is not a livelock, it is the model being told why — the
+// stalled cap bounds how often that can repeat.
 func (r *runner) livelock(call protocol.ToolCall, result string) (*protocol.Event, error) {
 	if !callSucceeded(result) {
 		r.lockKey, r.lockRun = "", 0
@@ -119,6 +124,25 @@ func (r *runner) livelock(call protocol.ToolCall, result string) (*protocol.Even
 // are declared prefixes on the result text (§2.3).
 func callSucceeded(result string) bool {
 	return !strings.HasPrefix(result, "error:") && !strings.HasPrefix(result, "refused (")
+}
+
+// stalled strikes the round out on failCap consecutive failed or refused
+// calls (§2.6): the model is told why each time, but a regenerated call —
+// even one token different in the args — escapes the byte-identical
+// livelock brake, so without a strike of its own the round burns the wire
+// until the caller kills it. Any success resets the run, and so does a
+// call-free turn (noToolTurn).
+func (r *runner) stalled(call protocol.ToolCall, result string) (*protocol.Event, error) {
+	if callSucceeded(result) {
+		r.failRun = 0
+		return nil, nil
+	}
+	r.failRun++
+	if r.failRun < failCap {
+		return nil, nil
+	}
+	reason := "stalled: " + strconv.Itoa(r.failRun) + " tool calls in a row all failed (" + call.Name + ")"
+	return r.fail(protocol.ClassStalled, reason, fmt.Errorf("%s: %w", reason, protocol.ErrTerminal))
 }
 
 // callHash is the normalized call identity: name plus canonicalized
@@ -209,6 +233,7 @@ func (r *runner) reinjectPad() error {
 // call earns a reminder; the second consecutive one fails the round
 // declared.
 func (r *runner) noToolTurn() (*protocol.Event, error) {
+	r.failRun = 0 // a call-free turn ends any run of failing calls
 	r.noTool++
 	if r.noTool < 2 {
 		msg := protocol.Message{Kind: protocol.MessageUser,

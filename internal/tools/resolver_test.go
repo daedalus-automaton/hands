@@ -130,19 +130,48 @@ func TestResolverResolveCreate(t *testing.T) {
 		}
 	})
 
-	t.Run("missing parent is an ordinary error", func(t *testing.T) {
-		_, err := res.ResolveCreate("no/such/dir/new.txt")
-		if err == nil {
-			t.Fatal("ResolveCreate with a missing parent: got nil error, want one")
+	t.Run("missing parents resolve — write creates them", func(t *testing.T) {
+		got, err := res.ResolveCreate("no/such/dir/new.txt")
+		if err != nil {
+			t.Fatalf("ResolveCreate under missing parents: %v", err)
 		}
-		if strings.Contains(err.Error(), "refused") {
-			t.Errorf("missing parent read as a refusal %q, want an ordinary error", err)
+		if want := res.Root() + "/no/such/dir/new.txt"; got != want {
+			t.Errorf("ResolveCreate = %q, want the full suffix kept under root: %q", got, want)
 		}
 	})
 
 	t.Run("lexical refusals still apply", func(t *testing.T) {
 		if _, err := res.ResolveCreate("../x"); err == nil {
 			t.Fatal("ResolveCreate(..): got nil error, want one")
+		}
+	})
+
+	t.Run("lexical refusals reach paths nothing backs yet", func(t *testing.T) {
+		// The components do not exist, so only the lexical rules can catch
+		// these: creation may not smuggle an ignored dir or a secret into
+		// directories that do not exist yet.
+		if _, err := res.ResolveCreate(".git/new.txt"); err == nil {
+			t.Error("ResolveCreate(.git/new.txt): got nil error, want an ignored-dir refusal")
+		} else if ref, ok := err.(*tools.Refusal); !ok || ref.Kind != tools.RefuseIgnoredDir {
+			t.Errorf("ResolveCreate(.git/new.txt): got %v, want a %q refusal", err, tools.RefuseIgnoredDir)
+		}
+		if _, err := res.ResolveCreate("fresh/.env"); err == nil {
+			t.Error("ResolveCreate(fresh/.env): got nil error, want a secret-file refusal")
+		} else if ref, ok := err.(*tools.Refusal); !ok || ref.Kind != tools.RefuseSecret {
+			t.Errorf("ResolveCreate(fresh/.env): got %v, want a %q refusal", err, tools.RefuseSecret)
+		}
+	})
+
+	t.Run("missing components under a symlinked ancestor stay jailed", func(t *testing.T) {
+		// The deepest existing ancestor is the only place a symlink can
+		// turn the path, so the walk must jail it whatever the missing
+		// components below it look like.
+		outside := t.TempDir()
+		mustSymlink(t, root, outside, "deepout")
+		_, err := res.ResolveCreate("deepout/sub/new.txt")
+		ref, ok := err.(*tools.Refusal)
+		if !ok || ref.Kind != tools.RefuseEscape {
+			t.Fatalf("ResolveCreate through an escaping symlink with missing components: got %v, want a %q refusal", err, tools.RefuseEscape)
 		}
 	})
 

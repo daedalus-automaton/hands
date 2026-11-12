@@ -1,11 +1,11 @@
 // Package loop is the conversation loop — the whole agent (§2.4–§2.8,
 // step 8): budgets and brakes, the pruning projection, window preflight,
-// livelock and no-tool tolerance, delivery validation with one free
-// correction, the closing phase on a non-cancellable context, cooperative
-// cancellation, stream-silence liveness, and the typed event stream with
-// exactly one terminal event. It is a plain synchronous function driven by
-// the caller's goroutine (§3.3); its only outputs are the emit callback
-// and the session store.
+// livelock, the stalled strike cap, no-tool tolerance, delivery validation
+// with one free correction, the closing phase on a non-cancellable
+// context, cooperative cancellation, stream-silence liveness, and the
+// typed event stream with exactly one terminal event. It is a plain
+// synchronous function driven by the caller's goroutine (§3.3); its only
+// outputs are the emit callback and the session store.
 package loop
 
 import (
@@ -48,6 +48,14 @@ const (
 	// fixed policy until a knob is actually needed — no config surface
 	// asks for one yet.
 	streamSilence = 20 * time.Minute
+
+	// failCap bounds consecutive failed or refused tool calls (§2.6): a
+	// model re-issuing a call it is told why it cannot make — regenerated
+	// with new args every turn, so the byte-identical livelock brake never
+	// sees a run — is the exact shape the wire burns on forever, and N in
+	// a row with no intervening success ends the round declared (stalled).
+	// ponytail: a fixed policy until a knob is actually needed.
+	failCap = 10
 )
 
 // closingWindow is the closing phase's delivery window (§2.5), armed at
@@ -132,6 +140,7 @@ type runner struct {
 	padVersion   int
 	padMsg       int // conv index of the live notebook message; -1 when none
 	noTool       int // consecutive assistant turns without a tool call
+	failRun      int // consecutive failed or refused tool calls (stalled cap)
 	lockKey      string
 	lockRun      int
 	pendingWarn  string

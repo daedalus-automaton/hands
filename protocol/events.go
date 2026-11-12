@@ -92,6 +92,7 @@ const (
 	ClassBudget        = "budget"
 	ClassStuck         = "stuck"
 	ClassDelivery      = "delivery-invalid"
+	ClassStalled       = "stalled"
 )
 
 // ClassOf names the taxonomy class of a provider or store error, decided

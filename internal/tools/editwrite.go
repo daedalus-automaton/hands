@@ -127,7 +127,7 @@ type writeArgs struct {
 
 func (t writeTool) Def() (string, json.RawMessage) {
 	return "write", json.RawMessage(`{
-  "description": "Create a file (or replace one wholesale) with the given text content, relative to the worktree root. The parent directory must exist. For changing part of an existing file prefer edit. Secrets and content over 1 MiB are refused.",
+  "description": "Create a file (or replace one wholesale) with the given text content, relative to the worktree root. Missing parent directories are created as needed. For changing part of an existing file prefer edit. Secrets and content over 1 MiB are refused.",
   "type": "object",
   "properties": {
     "path": {"type": "string", "description": "File to write, relative to the worktree root."},
@@ -160,8 +160,13 @@ func (t writeTool) Call(ctx context.Context, args json.RawMessage) string {
 
 // writeLocked replaces path's content atomically: a temp file in the same
 // directory, carrying the original permission mode (0600 for a new file —
-// never world-readable by accident), renamed over the target.
+// never world-readable by accident), renamed over the target. Missing
+// parent directories are created first — write accepts nested new paths;
+// edit's targets always exist, so for it the call is a no-op.
 func writeLocked(path string, content []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	mode := os.FileMode(0o600)
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode().Perm()
