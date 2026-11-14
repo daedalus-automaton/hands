@@ -244,3 +244,38 @@ func TestErrorSentinels(t *testing.T) {
 		t.Error("wrapped ErrRetriable must match through errors.Is")
 	}
 }
+
+// SeqMessage is one stored row beside its store position: the seq rides at
+// the top level with the Message fields inlined — the store row shape the
+// JSONL lens and the resume projection share — and a projected row rides a
+// negative seq.
+func TestSeqMessageJSONShape(t *testing.T) {
+	m := protocol.SeqMessage{
+		Seq:     3,
+		Message: protocol.Message{Kind: protocol.MessageUser, Text: "hi"},
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if got, want := string(b), `{"seq":3,"kind":"user","text":"hi"}`; got != want {
+		t.Errorf("SeqMessage marshals as %s, want %s — seq at the top level, Message inlined", got, want)
+	}
+
+	var back protocol.SeqMessage
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if !reflect.DeepEqual(m, back) {
+		t.Errorf("round trip changed the message:\n in: %+v\nout: %+v", m, back)
+	}
+
+	projected := protocol.SeqMessage{Seq: -1, Message: protocol.Message{Kind: protocol.MessageUser, Text: "summary"}}
+	b, err = json.Marshal(projected)
+	if err != nil {
+		t.Fatalf("marshal projected: %v", err)
+	}
+	if got, want := string(b), `{"seq":-1,"kind":"user","text":"summary"}`; got != want {
+		t.Errorf("a projected row marshals as %s, want %s", got, want)
+	}
+}

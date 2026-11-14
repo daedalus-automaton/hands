@@ -79,16 +79,23 @@ func prune(conv []protocol.Message, window int64) {
 	}
 }
 
+// msgTokens is one message's share of the size estimate (§2.4): text and
+// envelope overhead, plus each tool call's name and arguments.
+func msgTokens(m protocol.Message) int {
+	n := len(m.Text) + len(m.CallID) + 8
+	for _, c := range m.Calls {
+		n += len(c.Name) + len(c.Args) + 16
+	}
+	return n
+}
+
 // estimateTokens is the outgoing prompt's size estimate (§2.4): message
 // texts and tool schemas at the chars-per-token heuristic, plus a small
 // per-message overhead for the wire envelope.
 func estimateTokens(conv []protocol.Message, defs []provider.Tool) int {
 	n := 0
 	for _, m := range conv {
-		n += len(m.Text) + len(m.CallID) + 8
-		for _, c := range m.Calls {
-			n += len(c.Name) + len(c.Args) + 16
-		}
+		n += msgTokens(m)
 	}
 	for _, d := range defs {
 		n += len(d.Name) + len(d.Description) + len(d.Schema)

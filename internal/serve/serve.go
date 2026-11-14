@@ -414,6 +414,16 @@ func (r *round) riders() []*client {
 func (r *round) run(ctx context.Context, req protocol.Request) {
 	defer r.srv.wg.Done()
 	set, err := tools.New(req.Worktree, req.Delivery, hctx.SkillsDirs(req.Worktree)...)
+	if err == nil && req.Session != "" {
+		// The session token resolves uuid-first, then alias, at the loop
+		// boundary; an unknown token is a death before the terminal,
+		// declared below like any other.
+		var uuid string
+		uuid, _, err = r.srv.store.Resolve(ctx, req.Session)
+		if err == nil {
+			req.Session = uuid
+		}
+	}
 	if err == nil {
 		var term protocol.Event
 		term, err = loop.Run(ctx, r.srv.provider, r.srv.store, set, req, r.srv.knobs, r.emit)

@@ -40,11 +40,18 @@ func (r *runner) turn() (*protocol.Event, error) {
 	return r.runCalls(calls)
 }
 
-// prepare projects the conversation for the provider (prune §2.4) and
-// preflights the window, clamping this request's output tokens or
-// refusing an oversized prompt outright (§7).
+// prepare projects the conversation for the provider (prune §2.4), folds
+// the oldest span when the projection still crosses the compaction
+// fraction (§5.2 — stub-collapse is the first cure, compaction the
+// second), then preflights the window, clamping this request's output
+// tokens or refusing an oversized prompt outright (§7). A fold that cannot
+// make room leaves the refusal standing: compaction never truncates
+// blindly.
 func (r *runner) prepare(defs []provider.Tool) (*protocol.Event, error) {
 	prune(r.conv, r.window)
+	if err := r.maybeCompact(defs); err != nil {
+		return r.failErr(fmt.Errorf("compaction: %w", err))
+	}
 	clamp, reason := preflight(r.window, r.defOut, int64(estimateTokens(r.conv, defs)))
 	if reason != "" {
 		return r.fail(protocol.ClassContextWindow, reason,

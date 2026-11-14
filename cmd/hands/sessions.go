@@ -29,16 +29,25 @@ func cmdSessions(args []string) error {
 		return nil
 	}
 	for _, r := range rows {
-		fmt.Printf("%s  %s  %4d msgs  %s\n", r.UUID, r.Created.Format("2006-01-02 15:04:05"), r.Messages, string(r.Meta))
+		fmt.Printf("%s  %s  %s  %4d msgs  %s\n", r.UUID, aliasCol(r.Alias), r.Created.Format("2006-01-02 15:04:05"), r.Messages, string(r.Meta))
 	}
 	return nil
 }
 
+// aliasCol renders the listing's alias column: the alias when set, else a
+// placeholder so the columns stay aligned.
+func aliasCol(alias string) string {
+	if alias == "" {
+		return "-"
+	}
+	return alias
+}
+
 // cmdExport prints a session's JSONL view (§2.2, D3): rows are the truth,
-// JSONL is the grep/probe lens.
+// JSONL is the grep/probe lens. The token may be a uuid or an alias.
 func cmdExport(args []string) error {
 	if len(args) != 1 || args[0] == "" {
-		return fmt.Errorf("usage: hands export <uuid>")
+		return fmt.Errorf("usage: hands export <uuid-or-alias>")
 	}
 	path, err := session.DefaultPath()
 	if err != nil {
@@ -49,5 +58,9 @@ func cmdExport(args []string) error {
 		return err
 	}
 	defer store.Close()
-	return store.Export(context.Background(), os.Stdout, args[0])
+	uuid, _, err := store.Resolve(context.Background(), args[0])
+	if err != nil {
+		return err
+	}
+	return store.Export(context.Background(), os.Stdout, uuid)
 }

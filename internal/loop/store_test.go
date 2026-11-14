@@ -13,8 +13,9 @@ import (
 )
 
 // memStore is an in-memory Store: Run persists through the interface, not
-// *session.Store — any implementation carrying the three calls (open,
-// append, replay) runs a round end to end.
+// *session.Store — any implementation carrying the loop's four calls (open
+// with the alias, append, the seq-carrying replay, the compaction row)
+// runs a round end to end.
 type memStore struct {
 	mu       sync.Mutex
 	sessions int
@@ -24,7 +25,7 @@ type memStore struct {
 
 func newMemStore() *memStore { return &memStore{rows: map[string][]protocol.Message{}} }
 
-func (s *memStore) NewSession(ctx context.Context, meta json.RawMessage) (string, error) {
+func (s *memStore) NewSession(ctx context.Context, _ string, _ json.RawMessage) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sessions++
@@ -38,11 +39,24 @@ func (s *memStore) Append(ctx context.Context, session string, msg protocol.Mess
 	return int64(len(s.rows[session]) - 1), nil
 }
 
-func (s *memStore) Replay(ctx context.Context, session string) ([]protocol.Message, error) {
+// ReplaySeq hands the stored rows back in gapless order, each with its
+// position — the shape the compaction's store spans ride.
+func (s *memStore) ReplaySeq(ctx context.Context, session string) ([]protocol.SeqMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.replays = append(s.replays, session)
-	return append([]protocol.Message(nil), s.rows[session]...), nil
+	rows := s.rows[session]
+	out := make([]protocol.SeqMessage, len(rows))
+	for i, m := range rows {
+		out[i] = protocol.SeqMessage{Seq: int64(i), Message: m}
+	}
+	return out, nil
+}
+
+// Compact accepts the row: no test conversation below crosses the fold
+// threshold, so recording it would pin nothing here.
+func (s *memStore) Compact(ctx context.Context, session string, from, to int64, summary protocol.Message) error {
+	return nil
 }
 
 // runWithStore drives one round against an explicit store, collecting the

@@ -33,7 +33,7 @@ func openStore(t *testing.T) (*session.Store, string) {
 
 func mustSession(t *testing.T, s *session.Store, meta json.RawMessage) string {
 	t.Helper()
-	id, err := s.NewSession(context.Background(), meta)
+	id, err := s.NewSession(context.Background(), "", meta)
 	if err != nil {
 		t.Fatalf("new session: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestNewSessionStoresTokens(t *testing.T) {
 
 func TestNewSessionRejectsInvalidMeta(t *testing.T) {
 	s, _ := openStore(t)
-	if _, err := s.NewSession(context.Background(), json.RawMessage(`{nope`)); err == nil {
+	if _, err := s.NewSession(context.Background(), "", json.RawMessage(`{nope`)); err == nil {
 		t.Fatal("new session accepted invalid meta JSON, want error")
 	}
 }

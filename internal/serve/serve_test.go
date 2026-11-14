@@ -125,6 +125,7 @@ type env struct {
 	sock     string
 	worktree string
 	prov     *fakeProvider
+	store    *session.Store     // the server's store: seeded directly for resume tests
 	cancel   context.CancelFunc // the server's lifetime context
 	srvErr   chan error
 	stopped  bool // srvErr already consumed: Serve returned
@@ -171,7 +172,7 @@ func newEnvProv(t *testing.T, prov *fakeProvider) *env {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	srv := New(ctx, prov, store, loop.Knobs{})
-	env := &env{t: t, sock: sock, worktree: worktree, prov: prov, cancel: cancel, srvErr: make(chan error, 1)}
+	env := &env{t: t, sock: sock, worktree: worktree, prov: prov, store: store, cancel: cancel, srvErr: make(chan error, 1)}
 	go func() { env.srvErr <- srv.Serve(l) }()
 	// Serve documents that the store may close the moment it returns, so
 	// the shutdown must be awaited before the store goes away.

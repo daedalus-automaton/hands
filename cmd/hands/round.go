@@ -23,8 +23,8 @@ import (
 	"github.com/daedalus-automaton/hands/protocol"
 )
 
-// cmdRound runs one round (verb `round`, or `resume <uuid>` when session
-// is set): worktree from the process cwd (§2.3), prompt by the remaining
+// cmdRound runs one round (verb `round`, or `resume <uuid-or-alias>` when
+// session is set): worktree from the process cwd (§2.3), prompt by the remaining
 // words, -f, or piped stdin, config from the fixed path, events through
 // the viewer (D9). The loop is the same one module consumers call
 // in-process.
@@ -39,6 +39,12 @@ func cmdRound(args []string, resume string) error {
 	}
 	if err := applyOverrides(&cfg.Provider, overrides); err != nil {
 		return err
+	}
+	// The compaction override is a run knob, not a provider knob, so it
+	// lands on cfg.Run here: set means override the config file, unset (0)
+	// leaves it — 1.0 rides through as the off state.
+	if overrides.compactFrac != 0 {
+		cfg.Run.CompactFrac = overrides.compactFrac
 	}
 	p, err := provider.New(cfg.Provider, nil)
 	if err != nil {
@@ -57,6 +63,21 @@ func cmdRound(args []string, resume string) error {
 		return err
 	}
 	defer store.Close()
+	// The session token resolves uuid-first, then alias, at the entry
+	// point — every token-accepting path goes through Resolve. On resume,
+	// -a names the existing session instead.
+	if resume != "" {
+		uuid, _, err := store.Resolve(context.Background(), resume)
+		if err != nil {
+			return err
+		}
+		resume = uuid
+		if overrides.alias != "" {
+			if err := store.SetAlias(context.Background(), uuid, overrides.alias); err != nil {
+				return err
+			}
+		}
+	}
 	set, err := tools.New(worktree, cliDelivery(), hctx.SkillsDirs(worktree)...)
 	if err != nil {
 		return err
@@ -71,8 +92,10 @@ func cmdRound(args []string, resume string) error {
 		Delivery: cliDelivery(),
 	}
 	knobs := loop.Knobs{
-		WarnFrac: cfg.Run.WarnFrac,
-		Imports:  cfg.Context.Import,
+		WarnFrac:     cfg.Run.WarnFrac,
+		CompactFrac:  cfg.Run.CompactFrac,
+		Imports:      cfg.Context.Import,
+		SessionAlias: overrides.alias,
 	}
 	extra, err := subagentExtras(p, store, knobs, worktree, req.RoundID)
 	if err != nil {
@@ -87,18 +110,31 @@ func cmdRound(args []string, resume string) error {
 }
 
 // parseRound parses round's flags and resolves the prompt: the remaining
-// words, the -f file, or piped stdin, a validated --format, and the
-// thinking-knob and sampler overrides (§4).
+// words, the -f file, or piped stdin, a validated --format, the session
+// alias, the compaction override, and the thinking-knob and sampler
+// overrides (§4).
 func parseRound(args []string) (prompt, format string, ov roundOverrides, err error) {
 	fs := flag.NewFlagSet("round", flag.ContinueOnError)
 	promptFile := fs.String("f", "", "read the task prompt from this file")
 	formatPtr := fs.String("format", "text", "output format: text or json")
+	fs.StringVar(&ov.alias, "a", "", "name the session: fresh on round, the existing one on resume")
+	fs.StringVar(&ov.alias, "alias", "", "same as -a")
+	fs.Float64Var(&ov.compactFrac, "compact-frac", 0, "context fraction that compacts before a request, within (0, 1]; 1.0 = off (overrides the config file)")
 	fs.StringVar(&ov.reasoningEffort, "reasoning-effort", "", "openai-face effort dial: low|medium|high (overrides the config file)")
 	fs.StringVar(&ov.enableThinking, "enable-thinking", "", "openai-face qwen thinking toggle: true|false (overrides the config file)")
 	fs.Var(&ov.templateKwargs, "chat-template-kwarg", "vLLM chat_template_kwargs entry k=v; repeatable")
 	fs.Var(&ov.sampler, "sampler", "openai-face sampler knob k=v; repeatable")
 	if err := fs.Parse(args); err != nil {
 		return "", "", ov, err
+	}
+	// 0 is the unset sentinel, so only flag.Visit can tell an explicit
+	// --compact-frac 0 from a flag the command line never named — and the
+	// explicit 0 is refused: the help promises (0, 1], and letting it
+	// through would silently run the config value instead.
+	compactSet := false
+	fs.Visit(func(f *flag.Flag) { compactSet = compactSet || f.Name == "compact-frac" })
+	if compactSet && (math.IsNaN(ov.compactFrac) || ov.compactFrac <= 0 || ov.compactFrac > 1) {
+		return "", "", ov, fmt.Errorf("--compact-frac must be within (0, 1] (1.0 = off), got %v", ov.compactFrac)
 	}
 	if prompt, err = readPrompt(*promptFile, fs.Args()); err != nil {
 		return "", "", ov, err
@@ -111,9 +147,12 @@ func parseRound(args []string) (prompt, format string, ov roundOverrides, err er
 	return prompt, *formatPtr, ov, nil
 }
 
-// roundOverrides carries the CLI's thinking-knob and sampler flags: set
-// ones override the config file's provider values.
+// roundOverrides carries the CLI's per-call overrides: the session alias,
+// the compaction fraction, and the thinking-knob and sampler flags — set
+// ones override the config file's values.
 type roundOverrides struct {
+	alias           string
+	compactFrac     float64
 	reasoningEffort string
 	enableThinking  string // "true" | "false" | "" = leave the config value
 	templateKwargs  kwargArgs

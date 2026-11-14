@@ -237,6 +237,9 @@ func TestCLIConfigInit(t *testing.T) {
 	if !strings.Contains(string(raw), "provider:") || !strings.Contains(string(raw), "type: anthropic") {
 		t.Errorf("written config %q lacks the provider block", raw)
 	}
+	if !strings.Contains(string(raw), "compact_frac: 0.95") {
+		t.Errorf("written config %q lacks the compaction default (§5.2: on by default)", raw)
+	}
 
 	_, _, err = capture(t, func() error { return run([]string{"config", "init"}) })
 	if err == nil || !strings.Contains(err.Error(), "already exists") {

@@ -1,6 +1,6 @@
 // Package loop is the conversation loop — the whole agent (§2.4–§2.8,
 // step 8): budgets and brakes, the pruning projection, repetition-tail
-// cropping, window preflight,
+// cropping, window preflight, auto-compaction at a context fraction,
 // livelock, the stalled strike cap, no-tool tolerance, delivery validation
 // with one free correction, the closing phase on a non-cancellable
 // context, cooperative cancellation, stream-silence liveness, and the
@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -70,18 +71,22 @@ var closingWindow = 60 * time.Second
 // Knobs carries the round's configured defaults (§4 run block), resolved
 // by the caller from config.
 type Knobs struct {
-	WarnFrac float64  // budget warning threshold; <=0 → DefaultWarnFrac
-	Imports  []string // context.import names for system assembly
+	WarnFrac     float64  // budget warning threshold; <=0 → DefaultWarnFrac
+	CompactFrac  float64  // context fraction that compacts before a request; >=1 is the off state; <=0 → DefaultCompactFrac
+	Imports      []string // context.import names for system assembly
+	SessionAlias string   // the fresh session's alias (§2.2); "" = unnamed — children never carry it
 }
 
-// Store is the loop's view of the session store (§2.2): the three calls a
-// round makes — open, append, replay. *session.Store satisfies it; the
-// interface lives here, with its consumer (R5), so the loop is decoupled
-// from the SQLite implementation and store behavior is substitutable.
+// Store is the loop's view of the session store (§2.2): open, append, the
+// seq-carrying replay the compaction's store spans ride, and the compaction
+// row itself. *session.Store satisfies it; the interface lives here, with
+// its consumer (R5), so the loop is decoupled from the SQLite
+// implementation and store behavior is substitutable.
 type Store interface {
-	NewSession(ctx context.Context, meta json.RawMessage) (string, error)
+	NewSession(ctx context.Context, alias string, meta json.RawMessage) (string, error)
 	Append(ctx context.Context, session string, msg protocol.Message) (int64, error)
-	Replay(ctx context.Context, session string) ([]protocol.Message, error)
+	ReplaySeq(ctx context.Context, session string) ([]protocol.SeqMessage, error)
+	Compact(ctx context.Context, session string, from, to int64, summary protocol.Message) error
 }
 
 // Run drives one round (§3.2): the conversation loop over req, emitting
@@ -130,7 +135,9 @@ type runner struct {
 	session      string
 	sys          string
 	conv         []protocol.Message
+	seqs         []int64 // conv's store positions, parallel to conv; <0 = no messages row (this round's system prompt, compaction summaries)
 	window       int64
+	compactFrac  float64 // resolved compaction threshold; >=1 means off
 	defOut       int64
 	maxOut       int64
 	budget       *tracker
@@ -189,6 +196,17 @@ func newRunner(ctx context.Context, p provider.Provider, store Store, set *tools
 		deliverName: determineDeliverName(set),
 	}
 	r.window, r.defOut = p.Window()
+	// The compaction threshold resolves here once (§5.2): >=1 is the off
+	// state — never compact before the refusal; unset or invalid falls to
+	// the default, because compaction is on by default.
+	switch frac := knobs.CompactFrac; {
+	case frac >= 1:
+		r.compactFrac = frac
+	case frac <= 0 || math.IsNaN(frac):
+		r.compactFrac = DefaultCompactFrac
+	default:
+		r.compactFrac = frac
+	}
 	if req.Session == "" {
 		return r.seedFresh(ctx)
 	}
@@ -209,9 +227,10 @@ func checkReq(req protocol.Request) error {
 }
 
 // seedFresh opens the round's own session and stores the system prompt
-// and the opening user turn — the first rows a resume will replay.
+// and the opening user turn — the first rows a resume will replay. The
+// knob's alias, when set, names the fresh session.
 func (r *runner) seedFresh(ctx context.Context) (*runner, error) {
-	s, err := r.store.NewSession(ctx, nil)
+	s, err := r.store.NewSession(ctx, r.knobs.SessionAlias, nil)
 	if err != nil {
 		return nil, fmt.Errorf("loop: %w", err)
 	}
@@ -228,20 +247,24 @@ func (r *runner) seedFresh(ctx context.Context) (*runner, error) {
 // seedResume replays a stored session and seeds the resuming turn. The
 // stored system prompt is round 1's truth; this round re-assembles its
 // own (the repo map may have moved) and takes its place. The store is
-// not rewritten: history stays what was actually sent.
+// not rewritten: history stays what was actually sent. Replayed rows ride
+// with their store positions — the compaction's spans are store seqs —
+// and projected summaries ride row-less.
 func (r *runner) seedResume(ctx context.Context) (*runner, error) {
 	r.session = r.req.Session
-	rows, err := r.store.Replay(ctx, r.req.Session)
+	rows, err := r.store.ReplaySeq(ctx, r.req.Session)
 	if err != nil {
 		return nil, fmt.Errorf("loop: %w", err)
 	}
+	r.conv = append(r.conv, protocol.Message{Kind: protocol.MessageSystem, Text: r.sys})
+	r.seqs = append(r.seqs, -1) // this round's own system prompt: no store row
 	for _, m := range rows {
 		if m.Kind == protocol.MessageSystem {
 			continue
 		}
-		r.conv = append(r.conv, m)
+		r.conv = append(r.conv, m.Message)
+		r.seqs = append(r.seqs, m.Seq)
 	}
-	r.conv = append([]protocol.Message{{Kind: protocol.MessageSystem, Text: r.sys}}, r.conv...)
 	// An interrupted turn closes with declared results first: the new
 	// prompt must not slip between a tool call and its (synthesized)
 	// result — both wires reject that request shape.
@@ -382,12 +405,17 @@ func (r *runner) partial(payload protocol.PartialPayload) *protocol.Event {
 
 // record appends a completed message to the conversation and the store —
 // one INSERT on arrival (§5.2). A failed append kills the round: the store
-// is the durable truth a resume replays.
+// is the durable truth a resume replays. The store position rides beside
+// the message: conv and seqs stay parallel, because the compaction's spans
+// are store seqs.
 func (r *runner) record(msg protocol.Message) error {
 	r.conv = append(r.conv, msg)
-	if _, err := r.store.Append(r.execCtx(), r.session, msg); err != nil {
+	r.seqs = append(r.seqs, -1)
+	seq, err := r.store.Append(r.execCtx(), r.session, msg)
+	if err != nil {
 		return fmt.Errorf("session store: %w", err)
 	}
+	r.seqs[len(r.seqs)-1] = seq
 	return nil
 }
 

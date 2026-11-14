@@ -20,6 +20,11 @@ import (
 // run.warn_frac is left at zero.
 const DefaultWarnFrac = 0.70
 
+// DefaultCompactFrac is the built-in compaction threshold (§5.2) used when
+// run.compact_frac is left at zero; compaction is on by default and 1.0 is
+// the off state — never compact before the refusal.
+const DefaultCompactFrac = 0.95
+
 // Config is the whole file. Provider is required; Context and Run may be
 // absent and keep their zero defaults.
 type Config struct {
@@ -85,7 +90,8 @@ type Context struct {
 // Run carries round defaults (§2.5). There are no budget caps in config:
 // the request's MaxTokens is the only cap, opt-in.
 type Run struct {
-	WarnFrac float64 `yaml:"warn_frac"` // budget warning threshold into the loop; 0 = DefaultWarnFrac
+	WarnFrac    float64 `yaml:"warn_frac"`    // budget warning threshold into the loop; 0 = DefaultWarnFrac
+	CompactFrac float64 `yaml:"compact_frac"` // context fraction that compacts before a request (§5.2); 0 = DefaultCompactFrac, 1.0 = off
 }
 
 // DefaultPath is the config file's fixed home (§4).
@@ -147,6 +153,9 @@ func (c *Config) applyDefaults() {
 	if c.Run.WarnFrac == 0 {
 		c.Run.WarnFrac = DefaultWarnFrac
 	}
+	if c.Run.CompactFrac == 0 {
+		c.Run.CompactFrac = DefaultCompactFrac
+	}
 }
 
 func (c Config) validate() error {
@@ -162,6 +171,9 @@ func (c Config) validate() error {
 	}
 	if math.IsNaN(c.Run.WarnFrac) || c.Run.WarnFrac < 0 || c.Run.WarnFrac > 1 {
 		return fmt.Errorf("run.warn_frac: must be within [0, 1], got %v", c.Run.WarnFrac)
+	}
+	if math.IsNaN(c.Run.CompactFrac) || c.Run.CompactFrac < 0 || c.Run.CompactFrac > 1 {
+		return fmt.Errorf("run.compact_frac: must be within [0, 1] (1.0 = off), got %v", c.Run.CompactFrac)
 	}
 	return nil
 }

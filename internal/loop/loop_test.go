@@ -998,7 +998,7 @@ func TestRunKilledWithWedgedStream(t *testing.T) {
 func TestRunResumeRepairsInterruptedTurn(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
-	id, err := h.store.NewSession(ctx, nil)
+	id, err := h.store.NewSession(ctx, "", nil)
 	if err != nil {
 		t.Fatalf("seed session: %v", err)
 	}

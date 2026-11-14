@@ -48,7 +48,7 @@ type Event struct {
 // prompts, and no consumer configuration.
 type Request struct {
 	RoundID  string       `json:"round_id"`         // caller-minted; multiplexes rounds and keys reattach
-	Session  string       `json:"session"`          // session UUID; empty = fresh conversation
+	Session  string       `json:"session"`          // session token (uuid or alias, resolved uuid-first); empty = fresh conversation
 	Worktree string       `json:"worktree"`         // jail root; must exist, must be a dir
 	Prompt   string       `json:"prompt"`           // full user prompt; hands owns no task prompts
 	System   []string     `json:"system,omitempty"` // caller-supplied system additions, before hands' own assembly
@@ -97,4 +97,14 @@ type Message struct {
 	Text   string      `json:"text,omitempty"`
 	Calls  []ToolCall  `json:"calls,omitempty"`   // MessageToolCall
 	CallID string      `json:"call_id,omitempty"` // MessageToolResult: the call this result answers
+}
+
+// SeqMessage is one stored conversation row beside its store position:
+// Seq is the row's place in the session's gapless order (D10), negative
+// for a projected row — a compaction summary stands where its folded span
+// began and is itself no messages row, so a later compaction must chain
+// after the span it summarizes, never overlap it.
+type SeqMessage struct {
+	Seq int64 `json:"seq"`
+	Message
 }

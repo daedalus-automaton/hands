@@ -56,8 +56,9 @@ func cmdServe(args []string) error {
 	defer stop()
 	fmt.Fprintf(os.Stderr, "hands serve on %s\n", sock)
 	err = serve.New(ctx, p, store, loop.Knobs{
-		WarnFrac: cfg.Run.WarnFrac,
-		Imports:  cfg.Context.Import,
+		WarnFrac:    cfg.Run.WarnFrac,
+		CompactFrac: cfg.Run.CompactFrac,
+		Imports:     cfg.Context.Import,
 	}).Serve(l)
 	os.Remove(sock)
 	if ctx.Err() != nil {

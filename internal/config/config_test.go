@@ -35,6 +35,11 @@ func TestLoadMinimalAppliesDefaults(t *testing.T) {
 	if c.Run.WarnFrac != 0.70 {
 		t.Errorf("run.warn_frac = %v, want default 0.70", c.Run.WarnFrac)
 	}
+	// §5.2: compaction is on by default — compact_frac 0.95, with 1.0 the
+	// off state.
+	if c.Run.CompactFrac != config.DefaultCompactFrac {
+		t.Errorf("run.compact_frac = %v, want default %v", c.Run.CompactFrac, config.DefaultCompactFrac)
+	}
 	// thinking unset stays the provider-default empty string, never "off".
 	if c.Provider.Thinking != "" {
 		t.Errorf("provider.thinking = %q, want empty", c.Provider.Thinking)
@@ -61,6 +66,7 @@ context:
   import: [claude, agents]
 run:
   warn_frac: 0.5
+  compact_frac: 0.6
 `
 	c, err := config.Load(writeConfig(t, content))
 	if err != nil {
@@ -85,7 +91,7 @@ run:
 			},
 		},
 		Context: config.Context{Import: []string{"claude", "agents"}},
-		Run:     config.Run{WarnFrac: 0.5},
+		Run:     config.Run{WarnFrac: 0.5, CompactFrac: 0.6},
 	}
 	if !reflect.DeepEqual(c, want) {
 		t.Errorf("loaded config:\n got %+v\nwant %+v", c, want)
@@ -132,10 +138,11 @@ func TestLoadExplicitZeroWarnFracUsesDefault(t *testing.T) {
 	}
 }
 
-// Boundary values are valid: warn_frac 1 is kept (not defaulted away), and
-// thinking "on" loads.
+// Boundary values are valid: warn_frac 1 is kept (not defaulted away),
+// compact_frac 1 is kept as the declared off state, and thinking "on"
+// loads.
 func TestLoadBoundaryValues(t *testing.T) {
-	c, err := config.Load(writeConfig(t, "provider:\n  type: anthropic\n  thinking: on\nrun:\n  warn_frac: 1\n"))
+	c, err := config.Load(writeConfig(t, "provider:\n  type: anthropic\n  thinking: on\nrun:\n  warn_frac: 1\n  compact_frac: 1\n"))
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
@@ -144,6 +151,9 @@ func TestLoadBoundaryValues(t *testing.T) {
 	}
 	if c.Run.WarnFrac != 1 {
 		t.Errorf("run.warn_frac = %v, want 1", c.Run.WarnFrac)
+	}
+	if c.Run.CompactFrac != 1 {
+		t.Errorf("run.compact_frac = %v, want 1 — the off state is a set value, never defaulted away", c.Run.CompactFrac)
 	}
 }
 
@@ -161,6 +171,8 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"unknown thinking", "provider:\n  type: anthropic\n  thinking: maybe\n", "provider.thinking"},
 		{"negative warn_frac", "provider:\n  type: anthropic\nrun:\n  warn_frac: -0.1\n", "run.warn_frac"},
 		{"warn_frac above one", "provider:\n  type: anthropic\nrun:\n  warn_frac: 1.5\n", "run.warn_frac"},
+		{"negative compact_frac", "provider:\n  type: anthropic\nrun:\n  compact_frac: -0.1\n", "run.compact_frac"},
+		{"compact_frac above one", "provider:\n  type: anthropic\nrun:\n  compact_frac: 1.5\n", "run.compact_frac"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

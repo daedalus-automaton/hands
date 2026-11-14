@@ -27,11 +27,13 @@ func run(args []string) error {
 		return cmdRound(args[1:], "")
 	case "resume":
 		if len(args) < 2 {
-			return fmt.Errorf("usage: hands resume <uuid> [-f prompt.md] [--format json] [prompt words...]")
+			return fmt.Errorf("usage: hands resume <uuid-or-alias> [-f prompt.md] [--format json] [prompt words...]")
 		}
 		return cmdRound(args[2:], args[1])
 	case "export":
 		return cmdExport(args[1:])
+	case "replay":
+		return cmdReplay(args[1:])
 	case "serve":
 		return cmdServe(args[1:])
 	case "sessions":
@@ -59,14 +61,21 @@ func runConfig(args []string) error {
 func usage(w io.Writer) {
 	fmt.Fprint(w, `hands — an agentic harness
 
-  hands round [-f prompt.md] [--format text|json] [prompt words...]
+  hands round [-f prompt.md] [-a name] [--compact-frac f] [--format text|json] [prompt words...]
       Run one round; the process's working directory is the worktree.
       The prompt comes from the remaining words, -f, or piped stdin.
-  hands resume <uuid> [-f prompt.md] [--format text|json] [prompt words...]
+      -a names the fresh session (its alias, usable beside the uuid).
+  hands resume <uuid-or-alias> [-f prompt.md] [-a name] [--compact-frac f] [--format text|json] [prompt words...]
       Continue a stored session with a new prompt (words, -f, or piped
-      stdin).
-  hands export <uuid>
+      stdin); -a sets the session's alias.
+  hands export <uuid-or-alias>
       Print the session's store rows as JSONL.
+  hands replay <uuid-or-alias>... [--to <dir>] [--db <path>]
+      Rebuild files by re-applying the sessions' write and edit calls
+      into an existing empty directory (default ./replay-<name> of the
+      first token; --db is a store copy, opened read-only). The report
+      prints recovered/partial/missing per path; the exit is nonzero
+      when nothing was recovered.
   hands serve
       Serve rounds over WebSocket on ~/.config/hands/hands.sock.
   hands sessions

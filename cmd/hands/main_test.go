@@ -23,6 +23,7 @@ func TestRunDispatch(t *testing.T) {
 		{"config needs a subcommand", []string{"config"}, "only init is a verb"},
 		{"config rejects other subcommands", []string{"config", "set"}, "only init is a verb"},
 		{"resume needs a token", []string{"resume"}, "usage: hands resume"},
+		{"replay needs a token", []string{"replay"}, "usage: hands replay"},
 		{"export needs a token", []string{"export"}, "usage: hands export"},
 		{"export takes one token", []string{"export", "a", "b"}, "usage: hands export"},
 	}
@@ -79,6 +80,15 @@ func TestParseRound(t *testing.T) {
 			enableThinking:  "false",
 			templateKwargs:  kwargArgs{"num_beams=5", "stop=END"},
 		}},
+		{"alias short flag", []string{"-a", "dino-dev", "go"}, "go", "text", "", roundOverrides{alias: "dino-dev"}},
+		{"alias long flag", []string{"--alias", "dino-dev", "go"}, "go", "text", "", roundOverrides{alias: "dino-dev"}},
+		{"compaction override", []string{"--compact-frac", "0.8", "go"}, "go", "text", "", roundOverrides{compactFrac: 0.8}},
+		{"compaction off state rides through", []string{"--compact-frac", "1.0", "go"}, "go", "text", "", roundOverrides{compactFrac: 1}},
+		{"compaction override and alias together", []string{"--compact-frac", "0.5", "-a", "dino-dev", "go"}, "go", "text", "", roundOverrides{alias: "dino-dev", compactFrac: 0.5}},
+		{"compaction above one refused", []string{"--compact-frac", "1.5", "go"}, "", "", "must be within (0, 1]", roundOverrides{}},
+		{"compaction below the open interval refused", []string{"--compact-frac=-0.5", "go"}, "", "", "must be within (0, 1]", roundOverrides{}},
+		{"compaction NaN refused", []string{"--compact-frac", "NaN", "go"}, "", "", "must be within (0, 1]", roundOverrides{}},
+		{"compaction zero refused", []string{"--compact-frac", "0", "go"}, "", "", "must be within (0, 1]", roundOverrides{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -103,6 +113,12 @@ func TestParseRound(t *testing.T) {
 			}
 			if ov.enableThinking != tt.wantOv.enableThinking {
 				t.Errorf("enable-thinking override = %q, want %q", ov.enableThinking, tt.wantOv.enableThinking)
+			}
+			if ov.alias != tt.wantOv.alias {
+				t.Errorf("alias override = %q, want %q", ov.alias, tt.wantOv.alias)
+			}
+			if ov.compactFrac != tt.wantOv.compactFrac {
+				t.Errorf("compact-frac override = %v, want %v", ov.compactFrac, tt.wantOv.compactFrac)
 			}
 			if !slices.Equal(ov.templateKwargs, tt.wantOv.templateKwargs) {
 				t.Errorf("chat-template-kwarg overrides = %v, want %v", ov.templateKwargs, tt.wantOv.templateKwargs)

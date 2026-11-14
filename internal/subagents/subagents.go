@@ -174,7 +174,11 @@ func (r *Runner) runChild(ctx context.Context, def Definition, parentRound, prom
 		next = r.Emit
 	}
 	track := &usageTrack{next: next}
-	term, err := loop.Run(ctx, p, linkingStore{Store: r.Store, parent: parentRound}, set, req, r.Knobs, track.emit)
+	// Children are anonymous: the parent's alias knob names the parent's
+	// own fresh session and must not leak into the child's.
+	knobs := r.Knobs
+	knobs.SessionAlias = ""
+	term, err := loop.Run(ctx, p, linkingStore{Store: r.Store, parent: parentRound}, set, req, knobs, track.emit)
 	if err != nil {
 		return Result{Usage: track.total, Err: err}
 	}
@@ -246,12 +250,13 @@ func (t *usageTrack) emit(ev protocol.Event) {
 
 // linkingStore routes the child loop's session open through NewChildSession,
 // so the child's session row carries parent_round_id (Q3); appends and
-// replays ride the underlying store unchanged.
+// replays ride the underlying store unchanged. The alias argument is
+// dropped with the knob: children are anonymous.
 type linkingStore struct {
 	Store
 	parent string
 }
 
-func (s linkingStore) NewSession(ctx context.Context, meta json.RawMessage) (string, error) {
+func (s linkingStore) NewSession(ctx context.Context, alias string, meta json.RawMessage) (string, error) {
 	return s.NewChildSession(ctx, s.parent, meta)
 }

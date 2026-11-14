@@ -50,4 +50,5 @@ context:
 
 run:
   warn_frac: 0.70            # budget warning threshold into the loop (fires on set caps)
+  compact_frac: 0.95         # context fraction that compacts before a request; 1.0 = off
 `

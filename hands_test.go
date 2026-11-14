@@ -28,7 +28,7 @@ type memStore struct {
 
 func newMemStore() *memStore { return &memStore{rows: map[string][]protocol.Message{}} }
 
-func (s *memStore) NewSession(ctx context.Context, meta json.RawMessage) (string, error) {
+func (s *memStore) NewSession(ctx context.Context, _ string, _ json.RawMessage) (string, error) {
 	return "embedder-session", nil
 }
 
@@ -37,8 +37,17 @@ func (s *memStore) Append(ctx context.Context, session string, msg protocol.Mess
 	return int64(len(s.rows[session]) - 1), nil
 }
 
-func (s *memStore) Replay(ctx context.Context, session string) ([]protocol.Message, error) {
-	return s.rows[session], nil
+func (s *memStore) ReplaySeq(ctx context.Context, session string) ([]protocol.SeqMessage, error) {
+	rows := s.rows[session]
+	out := make([]protocol.SeqMessage, len(rows))
+	for i, m := range rows {
+		out[i] = protocol.SeqMessage{Seq: int64(i), Message: m}
+	}
+	return out, nil
+}
+
+func (s *memStore) Compact(ctx context.Context, session string, from, to int64, summary protocol.Message) error {
+	return nil
 }
 
 // The embedder path end to end: NewProvider against an SSE endpoint,
@@ -120,7 +129,7 @@ func TestFacadeOpenStore(t *testing.T) {
 		t.Fatalf("store file %s: %v", path, err)
 	}
 	var _ hands.Store = st
-	if _, err := st.NewSession(context.Background(), nil); err != nil {
+	if _, err := st.NewSession(context.Background(), "", nil); err != nil {
 		t.Fatalf("NewSession on the opened store: %v", err)
 	}
 }
