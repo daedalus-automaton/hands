@@ -124,6 +124,7 @@ func parseRound(args []string) (prompt, format string, ov roundOverrides, err er
 	fs.StringVar(&ov.enableThinking, "enable-thinking", "", "openai-face qwen thinking toggle: true|false (overrides the config file)")
 	fs.Var(&ov.templateKwargs, "chat-template-kwarg", "vLLM chat_template_kwargs entry k=v; repeatable")
 	fs.Var(&ov.sampler, "sampler", "openai-face sampler knob k=v; repeatable")
+	fs.BoolVar(&ov.skipToolCheck, "skip-tool-check", false, "accepted for the caller contract; the no-tool-call tolerance still applies")
 	if err := fs.Parse(args); err != nil {
 		return "", "", ov, err
 	}
@@ -157,6 +158,10 @@ type roundOverrides struct {
 	enableThinking  string // "true" | "false" | "" = leave the config value
 	templateKwargs  kwargArgs
 	sampler         kwargArgs
+	// ponytail: parse-only by brief — the flag clears the caller's argv
+	// (resume shares this set) but skipping the no-tool-call tolerance is
+	// not wired; the prose-terminal round task owns the Request/loop path.
+	skipToolCheck bool
 }
 
 // kwargArgs accumulates repeated k=v flags (--chat-template-kwarg,

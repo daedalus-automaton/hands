@@ -516,3 +516,42 @@ func TestCLIRoundSamplerOnAnthropicRefuses(t *testing.T) {
 		t.Fatalf("sampler flag on the anthropic face: err %v, want the openai-face refusal", err)
 	}
 }
+
+// The pinned caller contract: --skip-tool-check is a defined flag on the
+// round argv — resume shares the set — so a caller appending it launches
+// past flag parsing and the round runs as today. The flag is parse-only
+// here; the no-tool-call tolerance it names is loop-owned and unchanged.
+func TestCLIRoundSkipToolCheckAccepted(t *testing.T) {
+	e2eHome(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sseDeliverReply(`{"summary": "done"}`))
+	}))
+	defer srv.Close()
+	writeE2EConfig(t, srv.URL)
+
+	stdout, stderr, err := capture(t, func() error {
+		return run([]string{"round", "--skip-tool-check", "build", "the", "thing"})
+	})
+	if err != nil {
+		t.Fatalf("hands round --skip-tool-check: %v\nstderr: %s", err, stderr)
+	}
+	if !strings.Contains(stdout, `"summary"`) {
+		t.Errorf("round stdout %q lost the delivery payload", stdout)
+	}
+
+	rows := storedSessions(t)
+	if len(rows) != 1 {
+		t.Fatalf("%d sessions stored, want 1", len(rows))
+	}
+
+	stdout, stderr, err = capture(t, func() error {
+		return run([]string{"resume", rows[0].UUID, "--skip-tool-check", "continue"})
+	})
+	if err != nil {
+		t.Fatalf("hands resume --skip-tool-check: %v\nstderr: %s", err, stderr)
+	}
+	if !strings.Contains(stdout, `"summary"`) {
+		t.Errorf("resume stdout %q lost the delivery payload", stdout)
+	}
+}

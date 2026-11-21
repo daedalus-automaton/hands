@@ -89,6 +89,10 @@ func TestParseRound(t *testing.T) {
 		{"compaction below the open interval refused", []string{"--compact-frac=-0.5", "go"}, "", "", "must be within (0, 1]", roundOverrides{}},
 		{"compaction NaN refused", []string{"--compact-frac", "NaN", "go"}, "", "", "must be within (0, 1]", roundOverrides{}},
 		{"compaction zero refused", []string{"--compact-frac", "0", "go"}, "", "", "must be within (0, 1]", roundOverrides{}},
+		// The pinned caller contract: the flag must be defined so the
+		// caller's argv parses instead of dying at flag parsing; it rides
+		// into the overrides verbatim for the round task to wire.
+		{"skip-tool-check rides as a parsed override", []string{"--skip-tool-check", "go"}, "go", "text", "", roundOverrides{skipToolCheck: true}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -119,6 +123,9 @@ func TestParseRound(t *testing.T) {
 			}
 			if ov.compactFrac != tt.wantOv.compactFrac {
 				t.Errorf("compact-frac override = %v, want %v", ov.compactFrac, tt.wantOv.compactFrac)
+			}
+			if ov.skipToolCheck != tt.wantOv.skipToolCheck {
+				t.Errorf("skip-tool-check override = %v, want %v", ov.skipToolCheck, tt.wantOv.skipToolCheck)
 			}
 			if !slices.Equal(ov.templateKwargs, tt.wantOv.templateKwargs) {
 				t.Errorf("chat-template-kwarg overrides = %v, want %v", ov.templateKwargs, tt.wantOv.templateKwargs)
