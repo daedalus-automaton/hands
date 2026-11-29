@@ -26,17 +26,15 @@ const (
 	DefaultCompactFrac = 0.95
 
 	// keepRecentTokens is the token tail the fold always keeps, estimated
-	// at the charsPerToken heuristic like every window number here (pi's
-	// keepRecentTokens precedent; opencode's compaction.keep.tokens 15k is
-	// the sibling). ponytail: a fixed policy — no knob asks for one, and a
+	// at the charsPerToken heuristic like every window number here.
+	// ponytail: a fixed policy — no knob asks for one, and a
 	// window smaller than the tail folds everything but the system prompt.
 	keepRecentTokens = 20000
 
 	// summaryToolClip bounds one tool result inside the summary request's
 	// conversation: head+tail at the cap with the omitted count named, so
-	// a span of huge reads still fits the request (the opencode
-	// precedent). Only the request clips — the stored rows keep full
-	// fidelity.
+	// a span of huge reads still fits the request. Only the request clips
+	// — the stored rows keep full fidelity.
 	summaryToolClip = 2000
 )
 
@@ -158,10 +156,10 @@ func (r *runner) fold() error {
 // chooseCut picks the kept tail's start: walking backward, the smallest
 // boundary whose kept side fits the token budget. Valid boundaries are
 // user and assistant turns — never a tool result (a kept-side result whose
-// call folded would be a wire-invalid request: pi's call/result rule,
-// hands' wire has the same shape). When no boundary fits — even the
-// earliest one overshoots the tail budget — the fallback folds everything
-// but the system prompt (pi's retain-none).
+// call folded would be a wire-invalid request: calls and their results
+// travel together, and hands' wire has the same shape). When no boundary
+// fits — even the earliest one overshoots the tail budget — the fallback
+// folds everything but the system prompt.
 func chooseCut(conv []protocol.Message, keepTokens int) int {
 	acc := 0
 	cut := len(conv)

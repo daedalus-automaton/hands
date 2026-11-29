@@ -95,7 +95,7 @@ Roles and verdicts are the caller's: the caller names rounds, supplies the deliv
 
 ### 2.9 Context pre-fill and skills
 
-- **Harness pre-prompt:** as an agentic harness, hands ships its own system pre-prompt — the base preamble every round starts from: what the agent is, how it treats the worktree, tool discipline, refusal semantics, and closing behavior. Modeled on **pi** (badlogic/pi-mono): minimal, imperative, zero personality prose — a few dozen lines that assume a capable model and teach only what the harness itself enforces. It is the first layer of the fixed assembly order below and the only prompt text hands authors.
+- **Harness pre-prompt:** as an agentic harness, hands ships its own system pre-prompt — the base preamble every round starts from: what the agent is, how it treats the worktree, tool discipline, refusal semantics, and closing behavior. The shape: minimal, imperative, zero personality prose — a few dozen lines that assume a capable model and teach only what the harness itself enforces. It is the first layer of the fixed assembly order below and the only prompt text hands authors.
 - **Environment block:** the ambient facts every coding harness injects — resolved worktree root (the cwd it was called from), platform/OS, current date, git-worktree-or-not. Rides the stable prefix right after the harness rules.
 - **Global context:** `~/.config/hands/context/*.md` — operator-authored, embedded in every round.
 - **Local context:** `<worktree>/.hands/context/*.md` (plus `.hands/HANDS.md` as the single-file form) — project-authored, embedded for rounds whose worktree carries it.
@@ -234,7 +234,7 @@ Frames are the §3.2 types plus a tiny envelope: caller → `start(request)`, `c
 
 - The live conversation is typed message structs in memory; every message is INSERTed into the store **on arrival** — `hands.db` is the durable, full-fidelity truth; memory is just the working set.
 - **Pruning is a request-time projection, never a destruction:** window preflight and stub-collapse decide what goes *to the provider*; the store keeps everything. A resume replays full history and re-derives the same projection — a kill or crash loses nothing. One persist-time exception: the repetition-tail crop (§2.4, D17) — a degenerate assistant turn is stored in its cropped form with the marker; everything else keeps full fidelity.
-- **Compaction bounds long sessions.** When the projection still exceeds the window after stub-collapse, the oldest message span folds into one model-generated summary (the session's own model suffices — the opencode/pi pattern) and the conversation continues from summary + recent tail. The store records a **compaction row** (seq range, summary); original rows stay. Replay = rows + compaction rows in seq order, byte-identical reconstruction. The session never shrinks on disk while the provider window stays bounded. This is the field's settled auto-compact pattern with the marker persisted.
+- **Compaction bounds long sessions.** When the projection still exceeds the window after stub-collapse, the oldest message span folds into one model-generated summary (the session's own model suffices) and the conversation continues from summary + recent tail. The store records a **compaction row** (seq range, summary); original rows stay. Replay = rows + compaction rows in seq order, byte-identical reconstruction. The session never shrinks on disk while the provider window stays bounded. This is the field's settled auto-compact pattern with the marker persisted.
 - **Memory holds nothing unique** — reboot recovery is a replay, and the same DB serves the standalone face (`hands round`, `hands resume <uuid>`, `hands sessions`).
 
 ### 5.3 Identifiers and reboot recovery
@@ -353,7 +353,7 @@ Ordered steps:
 4. `internal/provider`: both wire faces (D12), each with streaming, tool-call shard accumulation, retry/backoff/`Retry-After`, typed errors, usage; land them in whichever order ships first.
 5. `internal/tools`: resolver (§2.3), read set + notebook + delivery; `edit`/`write`; `webfetch` (x/net extraction).
 6. `internal/session`: schema of §2.2, WAL, UUIDv7 keys, `seq`, compaction rows.
-7. `internal/context`: harness pre-prompt (pi-style minimal, §2.9), global/local pre-fill, skills index + jail extension, `context.import` per D6/D7, minimal repo map (D8); fixed assembly order in one function so the prefix-stability rule has a single owner.
+7. `internal/context`: harness pre-prompt (minimal, §2.9), global/local pre-fill, skills index + jail extension, `context.import` per D6/D7, minimal repo map (D8); fixed assembly order in one function so the prefix-stability rule has a single owner.
 8. `internal/loop`: conversation loop — budgets, warnings, pruning projection, livelock ×3, no-tool tolerance, delivery validation + one correction round, closing phase (`WithoutCancel`).
 9. `cmd/hands`: `round`, `resume`, `export`, `sessions`, `config init` — flat verbs; `round` derives the worktree from the process cwd (§2.3); the prompt by argument, `-f`, or piped stdin (§5); `--read-only` opts the tool set down (§2.3); readable text by default, `--format json` for the protocol event stream (D9).
 10. `internal/serve` + `cmd/hands serve`: the §5.1 WebSocket transport — `start`/`cancel`/`attach` envelope over `coder/websocket`, per-round event buffering keyed by `round_id`+`seq`, unix socket only (`~/.config/hands/hands.sock`, filesystem-permission auth).
@@ -380,7 +380,7 @@ Five real issues were raised; the maintainer decided all five and the body secti
 
 **R7 — `run` pruned as external leak.** The exec gate was consumer-world residue; hands's tool surface is `list`/`read`/`grep`/`glob`/`note`/`edit`/`write`/`webfetch`/delivery — the model never executes anything. D5 is deleted; §2.3, §6, and handoff step 5 updated accordingly. (§2.3, §6)
 
-**R8 — Compaction replicates opencode/pi.** The `summary_model` knob is deleted; compaction summarizes with the session's own model on both wires. (§4, §5.2)
+**R8 — Compaction uses the session's own model.** The `summary_model` knob is deleted; compaction summarizes with the session's own model on both wires. (§4, §5.2)
 
 **R9 — WebSocket is the default transport.** Go goroutines and channels cannot cross a process boundary — no mechanism exists for an external binary to share the loop's goroutines or write to its channels directly. Direct channel communication therefore exists only in-process (the module consumer's emit callback, §5); every external consumer rides `hands serve` over WebSocket, unix socket by default, path hardcoded at `~/.config/hands/hands.sock` until a knob is actually needed. (§5.1)
 

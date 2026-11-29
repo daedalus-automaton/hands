@@ -1,6 +1,6 @@
 # 006 — tool format: max_tokens_field on the openai face
 
-Spec 006 opened 2026-11-09. Status: not implemented — design, Q&A resolved (§5), execution-ready (Handoff). The openai face hardcodes `max_completion_tokens` as the output-token field; older OpenAI-compatible servers (vLLM builds, strict proxies) only accept `max_tokens`, and the resulting 400 lands as a terminal round failure the operator cannot configure away. This spec adds one explicit config knob for the output-token field name, default unchanged (the openai spelling), after surveying how pi-ai and opencode structure wire agnosticism — the per-model compat knob is the only layer hands lacks that a real endpoint hits.
+Spec 006 opened 2026-11-09. Status: not implemented — design, Q&A resolved (§5), execution-ready (Handoff). The openai face hardcodes `max_completion_tokens` as the output-token field; older OpenAI-compatible servers (vLLM builds, strict proxies) only accept `max_tokens`, and the resulting 400 lands as a terminal round failure the operator cannot configure away. This spec adds one explicit config knob for the output-token field name, default unchanged (the openai spelling) — the per-model compat knob is the only layer hands lacks that a real endpoint hits.
 
 ## 1. Problem statement
 
@@ -22,9 +22,9 @@ Hands reaches OpenAI-compatible endpoints (OpenAI, DeepSeek, Qwen, GLM, vLLM, Op
 | Closing-phase requests pin the delivery tool via `tool_choice`; the tools array always rides the request | internal/loop/turn.go:26, loop.go:408-431; provider.go:384-396 |
 | Provider knob docs live in one USAGE.md paragraph | USAGE.md:65 |
 
-## 3. Related-work survey (pi-ai, opencode)
+## 3. Layer survey
 
-Both products decompose wire agnosticism the same way: one internal message vocabulary, a small set of wire implementations keyed by protocol (pi's model `api`, opencode's provider `package`), and a per-model compat layer for dialect deviations within one protocol. pi's `OpenAICompletionsCompat` carries `maxTokensField` (`max_completion_tokens` | `max_tokens`, default the former) alongside a `thinkingFormat` with twelve named dialects; opencode exposes generic `settings`/`headers`/`body` merges. The remaining machinery — models.dev catalog, OAuth, dynamic model discovery, cross-provider handoff — serves their consumer-product surface, not the agnosticism mechanism, and hands's subagents (spec 002) already cover multi-model rounds. Mapping that onto hands: layer one exists (`protocol.Message`/`ToolCall`), layer two exists (`provider.type` = pi's `api`), layer three is partially built (three thinking knobs, tolerant decoding) and missing exactly the field-name knob. This spec adds that one knob and nothing else — no new wire face, no generic compat struct, no dialect expansion; each of those waits for a provider a real deployment actually needs (YAGNI).
+Established agent harnesses decompose wire agnosticism the same way: one internal message vocabulary, a small set of wire implementations keyed by protocol, and a per-model compat layer for dialect deviations within one protocol. Surveyed compat layers carry exactly this kind of knob — `maxTokensField` (`max_completion_tokens` | `max_tokens`, default the former) alongside thinking-format dialects, or generic settings/header/body merges. The remaining machinery such harnesses carry — model catalogs, OAuth, dynamic model discovery, cross-provider handoff — serves their consumer-product surface, not the agnosticism mechanism, and hands's subagents (spec 002) already cover multi-model rounds. Mapping that onto hands: layer one exists (`protocol.Message`/`ToolCall`), layer two exists (`provider.type`), layer three is partially built (three thinking knobs, tolerant decoding) and missing exactly the field-name knob. This spec adds that one knob and nothing else — no new wire face, no generic compat struct, no dialect expansion; each of those waits for a provider a real deployment actually needs (YAGNI).
 
 ## 4. Decided design
 
@@ -32,7 +32,7 @@ Both products decompose wire agnosticism the same way: one internal message voca
 
 The wire gives no up-front signal for which output-token field a server accepts, so the code cannot decide the format:
 
-- URL sniffing cannot distinguish vLLM builds behind identical URLs; pi itself keeps `maxTokensField` as an explicit per-model flag with a default, not a detection — its URL auto-detection covers vendor-level quirks only.
+- URL sniffing cannot distinguish vLLM builds behind identical URLs; the surveyed compat layers keep `maxTokensField` as an explicit per-model flag with a default, not a detection — URL auto-detection covers vendor-level quirks only.
 - Retry-on-400 fallback violates the spec'd posture (§2.1, openai.go:84-86): a set field a server rejects 400s operator-owned and terminal. A fallback would need brittle error-body text matching (error formats differ per server and version) and adds exactly the fallback-retry path the cascade-audit rule treats as an amplification risk.
 - A startup probe buys certainty at the cost of an extra request per provider and nondeterministic config.
 
@@ -59,7 +59,7 @@ No custom `MarshalJSON`, no dynamic struct tags, no `map[string]any` request bod
 
 ### 4.5 Non-goals
 
-No generic compat map (opencode's `body`) — `chat_template_kwargs` already covers the verbatim-merge need; a generic map earns existence only when a second merge need appears. No `system_role` knob — hands sends `system` (openai.go:157) and no known endpoint rejects it. No thinking-dialect expansion beyond the three existing knobs. No new wire face for Google or OpenAI Responses — both are reachable through compatible endpoints, and a face earns existence only when a needed provider lacks one.
+No generic compat map — `chat_template_kwargs` already covers the verbatim-merge need; a generic map earns existence only when a second merge need appears. No `system_role` knob — hands sends `system` (openai.go:157) and no known endpoint rejects it. No thinking-dialect expansion beyond the three existing knobs. No new wire face for Google or OpenAI Responses — both are reachable through compatible endpoints, and a face earns existence only when a needed provider lacks one.
 
 ## 5. Decisions (Q&A resolved 2026-11-09, Hugo)
 

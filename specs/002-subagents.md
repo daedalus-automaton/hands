@@ -1,10 +1,10 @@
 # 002 — subagents
 
-Status: design — Q&A resolved (§4, §7.3), execution-ready (§6, §7.4). Research prebuild statements (opencode, pi) live in `~/Projects/tasks/hands/subagents.md` and are not re-derived here.
+Status: design — Q&A resolved (§4, §7.3), execution-ready (§6, §7.4). Research prebuild statements live in `~/Projects/tasks/hands/subagents.md` and are not re-derived here.
 
 ## TL;DR — the approach
 
-- A parent loop calls a `task` tool (`{name, prompt}`) and hands spawns a **child loop in a goroutine** — in-process, own context window, own `internal/context` assembly, own provider SSE stream (opencode's model; pi's subprocesses are barred by R7).
+- A parent loop calls a `task` tool (`{name, prompt}`) and hands spawns a **child loop in a goroutine** — in-process, own context window, own `internal/context` assembly, own provider SSE stream; subprocesses are barred by R7.
 - **One in-flight child** (sequential v1): the tool blocks on the child's typed `Result{Text, Usage, Err}` over a channel — event-loop purity preserved, loop untouched.
 - Subagents are **registered in Go** by the embedding consumer; no config, no markdown discovery, no trust surface.
 - **Hard recursion bar**: child tool registries are built without the `task` tool — an omission, not a check.
@@ -16,7 +16,7 @@ Status: design — Q&A resolved (§4, §7.3), execution-ready (§6, §7.4). Rese
 
 A parent hands loop can delegate scoped, self-contained work to a child agent loop: a new `task` tool call spawns a child loop running in its own goroutine with its own context window (no parent history), its own `internal/context` assembly, and its own provider SSE stream. The child runs to a terminal event and returns one typed result message over a channel to the parent's tool call; the parent sees a single tool result (final text + usage). The child is an ordinary hands round — persisted, gapless `seq`, replayable via §5.1 `attach`, resumable/exportable like any other session. Recursion is hard-barred: the child's tool registry simply omits the `task` tool. Cancelling a parent round cascades to its children through `context.Context`; no new frames or protocol surface.
 
-This is opencode's in-process session model, realized with the Go runtime; pi's subprocess model is structurally barred in-hands (R7: no exec anywhere, and hands is an embedded library per §5).
+The session model is in-process, realized with the Go runtime; a subprocess model is structurally barred in-hands (R7: no exec anywhere, and hands is an embedded library per §5).
 
 ## 2. File map (new feature — files to create/change)
 
@@ -37,12 +37,12 @@ This is opencode's in-process session model, realized with the Go runtime; pi's 
 
 ### Q1: Where are subagents defined?
 
-hands is an embedded library (§5); the question is whether subagent rosters live in Go code, config.yaml, or markdown files (the opencode/pi frontmatter style).
+hands is an embedded library (§5); the question is whether subagent rosters live in Go code, config.yaml, or markdown files with frontmatter.
 
 Options:
 - A: Go API registry — the embedding consumer registers subagents programmatically at the composition root; hands core ships none.
 - B: config.yaml section — declarative roster in the existing strict-decoding config; new schema + validation surface.
-- C: markdown files with frontmatter in a discovered directory — drop-in authoring like opencode/pi; adds file discovery, parsing, and an untrusted-repo security surface (pi needed opt-in + confirmation for project-local agents).
+- C: markdown files with frontmatter in a discovered directory — drop-in authoring; adds file discovery, parsing, and an untrusted-repo security surface (project-local agents would need opt-in + confirmation).
 
 Recommendation: A — no config schema, no discovery, no trust surface; hands core stays a library and the CLI can later add one or two built-ins if a real use appears. Trade-off: no markdown drop-in authoring; that is a consumer convenience, not a core need (YAGNI).
 
@@ -62,11 +62,11 @@ Recommendation: A — the smallest diff that delivers the feature; parallelism i
 
 ### Q3: Are child rounds persisted, and how are they linked?
 
-pi discards child sessions; hands's store is already round-shaped. The question is persistence plus the parent↔child linkage schema.
+hands's store is already round-shaped. The question is persistence plus the parent↔child linkage schema.
 
 Options:
 - A: persist as ordinary rounds with a nullable `parent_round_id` column (one migration); children attach/resume/export like any round.
-- B: ephemeral children (pi-style) — no store rows; nothing to migrate, but no forensics and the child's trace is unrecoverable.
+- B: ephemeral children — no store rows; nothing to migrate, but no forensics and the child's trace is unrecoverable.
 - C: dedicated child-rounds table — parallel schema, duplicated replay logic; a second mechanism for no gain.
 
 Recommendation: A — the store already handles everything, the linkage column is the whole diff, and forensics stay cheap. Trade-off: one migration and child rows accumulate (acceptable; sessions are prunable like any other).
@@ -91,14 +91,14 @@ Options:
 - A: hard bar — the child's tool registry omits `task`; no depth concept exists anywhere.
 - B: configurable depth cap — new config surface, and the invariant "a task tool call never nests" erodes a little with every depth level used.
 
-Recommendation: A — unambiguous forever, zero mechanism (an omission, not a check); opencode reaches the same place with an override and it is the one piece of its design worth copying verbatim. Trade-off: a child cannot delegate, which is exactly the point.
+Recommendation: A — unambiguous forever, zero mechanism (an omission, not a check). Trade-off: a child cannot delegate, which is exactly the point.
 
 - Answer: A.
 
 ### Q6: What exactly does the parent's tool result contain?
 
 Options:
-- A: final text + usage summary, capped size (pi caps at 50 KB); full trace lives in the child round.
+- A: final text + usage summary, capped size (50 KB); full trace lives in the child round.
 - B: full child transcript inlined — no cap needed but floods the parent context window and doubles storage of every token the child produced.
 
 Recommendation: A — the parent needs the answer and the cost, not the transcript; the cap keeps a runaway child from blowing the parent's window. Trade-off: parent cannot cite child internals without attaching the child round — which it can.
@@ -128,18 +128,18 @@ Verification commands: `go build -o /dev/null ./...`, `go test ./...` (targeted:
 
 ### 7.1 Prior art (verified 2026-10-25)
 
-- **opencode**: MCP servers are config-defined (`opencode.jsonc`, `mcp` key). Local servers run as **child processes over stdio** (opencode execs them); remote servers connect by URL over SSE/HTTP with `headers` or automatic OAuth (401 detection, dynamic client registration, token cache, `opencode mcp auth` CLI). MCP tools appear alongside built-ins **prefixed with the server name** (`mcp_<server>_<tool>`), with per-tool glob enable/disable (`tools` key) and a 30 s default call timeout. The docs warn that a server's tool descriptions alone can exceed the context limit.
-- **pi**: the core stance was explicit refusal — "pi does not and will not support MCP … MCP servers are overkill" (Mario Zechner, Nov 2025). Secondary reporting (Oct 2026) says pi later shipped MCP in core anyway, reversing the stance under demand.
+- **Config-defined MCP with exec'd stdio children**: one surveyed harness defines MCP servers in its config file. Local servers run as **child processes over stdio** (the harness execs them); remote servers connect by URL over SSE/HTTP with `headers` or automatic OAuth (401 detection, dynamic client registration, token cache, an auth CLI). MCP tools appear alongside built-ins **prefixed with the server name** (`mcp_<server>_<tool>`), with per-tool glob enable/disable and a 30 s default call timeout. Its docs warn that a server's tool descriptions alone can exceed the context limit.
+- **Refusal, then reversal**: another surveyed harness initially refused MCP outright as overkill, then shipped it in core anyway under demand — the demand signal for MCP in agentic harnesses is real.
 - **Go ecosystem**: the official `github.com/modelcontextprotocol/go-sdk` (with Google) reached v1.0.0 in late 2025, covering both clients and servers.
 
-Sources: [opencode MCP docs](https://opencode.ai/docs/mcp-servers/), [Mario Zechner's pi post](https://mariozechner.at/posts/2025-11-30-pi-coding-agent), [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk).
+Sources: [modelcontextprotocol/go-sdk](https://github.com/modelcontextprotocol/go-sdk).
 
 ### 7.2 Decided
 
 - **An MCP tool is just another tool call.** MCP tools enter the existing `internal/tools` registry and interface — no second execution model, no new agent surface, no new provider face. The subagent work's per-loop tool allowlist scopes which rounds see which MCP tools for free.
 - **R7 holds verbatim: hands never execs.** The MCP client is transport-agnostic: it speaks the protocol over an `io.Reader`/`io.Writer` pair (stdio) and over HTTP/SSE (remote). For local servers, the **embedding consumer owns the process** — the composition root execs the server and hands its pipes; the hands tree contains no exec anywhere.
 - **Tools-only scope.** The client implements `tools/list` and `tools/call` — the stable core of the protocol. Resources, prompts, sampling, elicitation, roots: out of scope until a consumer demands one (YAGNI).
-- **Definition surface is the Go API** — same answer as Q1: the consumer registers servers programmatically with an **explicit tool allowlist**; no config schema, and the allowlist keeps tool descriptions from bloating the parent context — the failure opencode itself documents.
+- **Definition surface is the Go API** — same answer as Q1: the consumer registers servers programmatically with an **explicit tool allowlist**; no config schema, and the allowlist keeps tool descriptions from bloating the parent context — the surveyed failure mode.
 - **Naming and failure semantics**: tools are registered as `mcp_<server>_<tool>` (unambiguous provenance, collision-free with built-ins); a failed server means its tools are **absent from the registry, never stubs**; tool-call errors map into the existing typed error vocabulary and the closed refusal surface — no new error taxonomy.
 - **No OAuth in core.** Remote auth is header-based at registration (consumer supplies credentials); the 401/OAuth/dynamic-registration machinery is a consumer concern. Call timeouts reuse the provider layer's bounded-timeout patterns.
 
@@ -168,17 +168,17 @@ Options:
 
 Recommendation: A — the consumer can use the existing server ecosystem on day one instead of waiting for hosted servers; R7 stays verbatim because the exec lives in consumer code, not the hands tree; one client, two transports, one test surface. Trade-off: pipe-lifecycle edge cases (half-close, stalled stderr) become hands test surface — bounded and testable, unlike an R7 exception.
 
-- Answer: A (2026-10-25) — opencode's dual-transport stance is replicated: hands speaks both wires. The one opencode mechanism that cannot cross over is exec-from-config (R7 bars exec in the hands tree), so that boundary moves to the composition root: the consumer execs the local server and hands the pipes to hands. Stdio in MCP is the wire, not an output surface — JSON-RPC requests go into the server's stdin, tool definitions and results come back on its stdout as ordinary tool results in the parent round; the server's stderr is its log stream and is drained or ignored by the consumer, never reaching the model.
+- Answer: A (2026-10-25) — the surveyed dual-transport stance is adopted: hands speaks both wires. The one surveyed mechanism that cannot cross over is exec-from-config (R7 bars exec in the hands tree), so that boundary moves to the composition root: the consumer execs the local server and hands the pipes to hands. Stdio in MCP is the wire, not an output surface — JSON-RPC requests go into the server's stdin, tool definitions and results come back on its stdout as ordinary tool results in the parent round; the server's stderr is its log stream and is drained or ignored by the consumer, never reaching the model.
 
-### 7.4 Replication map — opencode mechanism → hands shape (Go advantages)
+### 7.4 Surveyed mechanism → hands shape (Go advantages)
 
-| opencode mechanism | hands replication | Go advantage used |
+| Surveyed mechanism | hands replication | Go advantage used |
 | --- | --- | --- |
 | `mcp` config key, both `local` (exec'd stdio) and `remote` (SSE/HTTP) server types | one `Client`, two transports behind a `Transport` interface (`io.ReadWriteCloser` for pipes, `net/http` for streamable HTTP/SSE); exec happens in the consumer's composition root, never in the hands tree | small interfaces: the transport is a two-method interface, so stdio and HTTP are two thin implementations, zero dependency (stdlib only) |
-| proxying the model's tool call to the server, 30 s default timeout | `CallTool(ctx, server, tool, args)` — each call is a `context.Context`-scoped request; the opencode timeout becomes a ctx deadline; killing a server's context tears down its in-flight calls | `context.Context` deadline/cancellation composition; goroutine-per-server reader loop matches JSON-RPC response ids to pending calls via channels |
+| proxying the model's tool call to the server, 30 s default timeout | `CallTool(ctx, server, tool, args)` — each call is a `context.Context`-scoped request; the surveyed 30 s timeout becomes a ctx deadline; killing a server's context tears down its in-flight calls | `context.Context` deadline/cancellation composition; goroutine-per-server reader loop matches JSON-RPC response ids to pending calls via channels |
 | tools appear alongside built-ins, prefixed `mcp_<server>_<tool>` | same prefix rule at registration into the existing `internal/tools` registry; the subagent per-loop allowlist scopes them per round for free | the registry is already an interface — MCP tools are just more `Tool` implementations, no new execution model |
 | per-tool glob enable/disable in config | explicit tool allowlist at registration (Go API) — no glob language, no config surface | plain Go slices/maps at the composition root; compile-time instead of pattern-matching at runtime |
-| auto-OAuth, token cache, `opencode mcp auth` CLI | out of scope in core — header-based credentials at registration; OAuth is a consumer concern | nothing Go-specific: YAGNI |
+| auto-OAuth, token cache, auth CLI | out of scope in core — header-based credentials at registration; OAuth is a consumer concern | nothing Go-specific: YAGNI |
 | "server's tool descriptions can exceed the context limit" warning | allowlist is mandatory at registration, so description bloat is bounded by construction; a dead server's tools are absent, never stubs | — |
 
 File map additions (on top of §2): `internal/mcp/mcp.go` (new) — `Transport`, `PipeTransport`, `HTTPTransport`, `Client` with `ListTools`/`CallTool`, one goroutine per connected server, request-id matching over channels, ctx-scoped deadlines; `internal/tools` (change) — MCP tools register as ordinary `Tool` implementations under the `mcp_<server>_<tool>` prefix. Verification adds `go test ./internal/mcp/...`.

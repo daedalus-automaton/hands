@@ -29,8 +29,8 @@ import (
 	"github.com/daedalus-automaton/hands/internal/tools"
 )
 
-// The client's policy numbers (§7.4): the call timeout is opencode's 30 s
-// default become a ctx deadline; the handshake gets its own window.
+// The client's policy numbers (§7.4): the call timeout is a 30 s default
+// become a ctx deadline; the handshake gets its own window.
 // ponytail: fixed policies — no knob has been asked for.
 const (
 	callTimeout = 30 * time.Second
@@ -203,7 +203,7 @@ func (c *Client) CallTool(ctx context.Context, name string, args json.RawMessage
 // prefixed mcp_<server>_<tool>; the composition root appends them to the
 // standard set's Tools. allow names the server-side tools to register —
 // mandatory by construction: a server whose every description rides into
-// the context is the failure opencode documents, so there is no
+// the context is a documented context-bloat failure, so there is no
 // register-all default. Two allowed tools whose names sanitize to the same
 // registered name refuse here: ambiguity never registers. Cross-server
 // uniqueness rides the server names, which are the consumer's own

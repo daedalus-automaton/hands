@@ -1,7 +1,7 @@
 package context
 
 // The harness pre-prompt (§2.9): the base preamble every round starts
-// from, modeled on pi — minimal, imperative, zero personality prose. It
+// from — minimal, imperative, zero personality prose. It
 // teaches only what hands itself enforces: the jail, the refusal
 // vocabulary, the notebook, skills, the operator-instructions boundary,
 // and closing behavior. It is the only prompt text hands authors.
