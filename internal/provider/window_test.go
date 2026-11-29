@@ -104,10 +104,14 @@ func TestWithMaxOutputClampsRequest(t *testing.T) {
 	}
 }
 
-// A base URL that already spells the wire's tail is used verbatim:
-// OpenAI-compatible providers in the wild do not share one version prefix
-// (§4). A base that merely ends at a version segment still gets the wire
-// path appended.
+// A base URL that already spells the endpoint's tail is used verbatim —
+// a fully-spelled endpoint URL means exactly that, not a prefix to append
+// to (§4). Otherwise each face follows its own convention: the openai
+// face follows the OpenAI SDK — the base carries the version root and
+// hands appends only /chat/completions (version roots in the wild are
+// multi-segment, e.g. Z.AI's /api/coding/paas/v4, or compatibility-named,
+// e.g. Cohere's /compatibility/v1) — while the anthropic face keeps its
+// bare-origin convention and appends /v1/messages.
 func TestEndpointVerbatimTail(t *testing.T) {
 	tests := []struct {
 		name string
@@ -117,9 +121,11 @@ func TestEndpointVerbatimTail(t *testing.T) {
 	}{
 		{"default when unset", "", "/v1/messages", "https://default.example/v1/messages"},
 		{"plain base gets the path", "https://gw.example", "/v1/messages", "https://gw.example/v1/messages"},
-		{"version-only base gets the path", "https://gw.example/v1", "/v1/chat/completions", "https://gw.example/v1/v1/chat/completions"},
-		{"fully spelled openai endpoint verbatim", "https://gw.example/v4/chat/completions", "/v1/chat/completions", "https://gw.example/v4/chat/completions"},
-		{"fully spelled endpoint with trailing slash", "https://gw.example/v4/chat/completions/", "/v1/chat/completions", "https://gw.example/v4/chat/completions"},
+		{"version-root base gets the method path", "https://gw.example/v1", "/chat/completions", "https://gw.example/v1/chat/completions"},
+		{"z.ai multi-segment version root gets the method path", "https://api.z.ai/api/coding/paas/v4", "/chat/completions", "https://api.z.ai/api/coding/paas/v4/chat/completions"},
+		{"cohere compatibility version root gets the method path", "https://api.cohere.com/compatibility/v1", "/chat/completions", "https://api.cohere.com/compatibility/v1/chat/completions"},
+		{"fully spelled openai endpoint verbatim", "https://gw.example/v4/chat/completions", "/chat/completions", "https://gw.example/v4/chat/completions"},
+		{"fully spelled endpoint with trailing slash", "https://gw.example/v4/chat/completions/", "/chat/completions", "https://gw.example/v4/chat/completions"},
 		{"fully spelled anthropic endpoint verbatim", "https://gw.example/v1/messages", "/v1/messages", "https://gw.example/v1/messages"},
 	}
 	for _, tt := range tests {
@@ -133,6 +139,7 @@ func TestEndpointVerbatimTail(t *testing.T) {
 
 func TestWireTail(t *testing.T) {
 	tests := map[string]string{
+		"/chat/completions":    "/completions",
 		"/v1/chat/completions": "/chat/completions",
 		"/v1/messages":         "/messages",
 		"/messages":            "",
@@ -144,22 +151,44 @@ func TestWireTail(t *testing.T) {
 	}
 }
 
-// A verbatim endpoint survives New on each wire face — the config value is
-// the URL, not a prefix to append to (§4).
+// New resolves each face's configured URL per its face's convention (§4):
+// on the openai face the OpenAI SDK convention rules — a version-root base
+// gets only /chat/completions appended (no version rescue: a bare-origin
+// base dials the origin root and must be re-spelled, the documented
+// breaking change) and a fully-spelled endpoint is kept verbatim; the
+// anthropic face keeps its bare-origin convention, a fully-spelled
+// endpoint verbatim.
 func TestNewKeepsVerbatimEndpoint(t *testing.T) {
-	p, err := New(config.Provider{Type: "openai", Model: "m", URL: "https://gw.example/v4/chat/completions"}, nil)
-	if err != nil {
-		t.Fatalf("New openai: %v", err)
+	tests := []struct {
+		name string
+		typ  string
+		url  string
+		want string
+	}{
+		{"openai version-root base gets the method path", "openai", "https://gw.example/v4", "https://gw.example/v4/chat/completions"},
+		{"openai z.ai multi-segment version root", "openai", "https://api.z.ai/api/coding/paas/v4", "https://api.z.ai/api/coding/paas/v4/chat/completions"},
+		{"openai cohere compatibility version root", "openai", "https://api.cohere.com/compatibility/v1", "https://api.cohere.com/compatibility/v1/chat/completions"},
+		{"openai bare origin is not rescued — re-spell the version root", "openai", "https://api.openai.com", "https://api.openai.com/chat/completions"},
+		{"openai fully-spelled endpoint verbatim", "openai", "https://gw.example/v4/chat/completions", "https://gw.example/v4/chat/completions"},
+		{"anthropic fully-spelled endpoint verbatim", "anthropic", "https://gw.example/v1/messages", "https://gw.example/v1/messages"},
 	}
-	if got := p.(*openaiWire).url; got != "https://gw.example/v4/chat/completions" {
-		t.Errorf("openai url %q, want the configured endpoint verbatim", got)
-	}
-	p, err = New(config.Provider{Type: "anthropic", Model: "m", URL: "https://gw.example/v1/messages"}, nil)
-	if err != nil {
-		t.Fatalf("New anthropic: %v", err)
-	}
-	if got := p.(*anthropicWire).url; got != "https://gw.example/v1/messages" {
-		t.Errorf("anthropic url %q, want the configured endpoint verbatim", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := New(config.Provider{Type: tt.typ, Model: "m", URL: tt.url}, nil)
+			if err != nil {
+				t.Fatalf("New %s: %v", tt.typ, err)
+			}
+			var got string
+			switch w := p.(type) {
+			case *openaiWire:
+				got = w.url
+			case *anthropicWire:
+				got = w.url
+			}
+			if got != tt.want {
+				t.Errorf("%s url %q, want %q", tt.typ, got, tt.want)
+			}
+		})
 	}
 }
 

@@ -39,6 +39,9 @@ func TestNewValidation(t *testing.T) {
 
 // Each wire face targets its provider's endpoint: the documented default
 // when no URL is set, the caller's base (trailing slash trimmed) otherwise.
+// The openai default itself carries the version root — the SDK-convention
+// fallback is https://api.openai.com/v1 + /chat/completions — while the
+// anthropic face keeps its bare-origin default + /v1/messages append.
 func TestNewEndpointDefaults(t *testing.T) {
 	p, err := New(config.Provider{Type: "anthropic", Model: "m"}, nil)
 	if err != nil {

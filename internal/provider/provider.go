@@ -144,7 +144,7 @@ func New(cfg config.Provider, prices Prices) (Provider, error) {
 	case "anthropic":
 		return &anthropicWire{wire: w, url: endpoint(cfg.URL, "https://api.anthropic.com", "/v1/messages")}, nil
 	case "openai":
-		return &openaiWire{wire: w, url: endpoint(cfg.URL, "https://api.openai.com", "/v1/chat/completions")}, nil
+		return &openaiWire{wire: w, url: endpoint(cfg.URL, "https://api.openai.com/v1", "/chat/completions")}, nil
 	case "":
 		return nil, fmt.Errorf("provider: type is required (anthropic or openai)")
 	default:
@@ -182,11 +182,12 @@ func newClient(headerTimeout time.Duration) *http.Client {
 	}
 }
 
-// endpoint joins a base URL (defaulting when unset) with the wire's path.
-// A base that already spells the wire's tail is used verbatim:
-// OpenAI-compatible providers in the wild do not share one version prefix
-// (…/v1, …/v4, …/openai/v1), so a base naming the full endpoint means
-// exactly that, not a prefix to append to.
+// endpoint joins a base URL (defaulting when unset) with the wire's path,
+// following the OpenAI SDK convention: the base carries the version root
+// (e.g. …/v1, …/v4) and the client appends only the method path
+// (/chat/completions). A base that already spells the endpoint's tail is
+// used verbatim — a fully-spelled endpoint URL means exactly that, not a
+// prefix to append to.
 func endpoint(base, fallback, path string) string {
 	if base == "" {
 		base = fallback
@@ -198,9 +199,9 @@ func endpoint(base, fallback, path string) string {
 	return base + path
 }
 
-// wireTail is the wire path without its leading version segment — the
-// part a fully-spelled endpoint URL ends with ("/chat/completions",
-// "/messages").
+// wireTail is the part of the wire path a fully-spelled endpoint URL ends
+// with ("/completions" for "/chat/completions", "/messages" for
+// "/v1/messages").
 func wireTail(path string) string {
 	rest := path[1:]
 	if i := strings.Index(rest, "/"); i >= 0 {

@@ -32,8 +32,8 @@ func TestOpenAIRequestShape(t *testing.T) {
 		"deliver")
 
 	r := rec.req
-	if r.URL.Path != "/v1/chat/completions" {
-		t.Errorf("path %q, want /v1/chat/completions", r.URL.Path)
+	if r.URL.Path != "/chat/completions" {
+		t.Errorf("path %q, want /chat/completions", r.URL.Path)
 	}
 	if got := r.Header.Get("authorization"); got != "Bearer k-test" {
 		t.Errorf("authorization %q, want Bearer k-test", got)
