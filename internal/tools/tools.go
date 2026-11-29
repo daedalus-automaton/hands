@@ -1,6 +1,6 @@
 // Package tools is the model's only hands (§2.3): the jailed tool surface —
-// list, read, grep, glob, note, edit, write, webfetch, and the delivery
-// tool — over the worktree, the only filesystem the model may touch. Every
+// list, read, grep, glob, note, edit, write, mv, rm, webfetch, and the
+// delivery tool — over the worktree, the only filesystem the model may touch. Every
 // outcome the model can act on, refusals included, is plain-language text on
 // the tool result; the harness's control flow never depends on model
 // misbehavior. The model never executes anything: there is no run tool and
@@ -60,6 +60,8 @@ func New(worktree string, delivery protocol.DeliverySpec, readRoots ...string) (
 			nb.tool(),
 			newEdit(res),
 			newWrite(res),
+			newMv(res),
+			newRm(res),
 			newWebFetch(),
 			del,
 		},

@@ -116,7 +116,7 @@ func TestNewBuildsStandardToolSet(t *testing.T) {
 		n, _ := tool.Def()
 		names = append(names, n)
 	}
-	want := []string{"list", "read", "grep", "glob", "note", "edit", "write", "webfetch", "deliver"}
+	want := []string{"list", "read", "grep", "glob", "note", "edit", "write", "mv", "rm", "webfetch", "deliver"}
 	if len(names) != len(want) {
 		t.Fatalf("tool set is %v, want %v", names, want)
 	}

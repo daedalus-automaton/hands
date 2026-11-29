@@ -293,7 +293,7 @@ func TestRunnerSpawnedChildRoundIsOrdinarySession(t *testing.T) {
 			t.Errorf("the child's registry offers task: %v — recursion is hard-barred", req.Tools)
 		}
 	}
-	if !reflect.DeepEqual(req.Tools, []string{"list", "read", "grep", "glob", "note", "edit", "write", "webfetch", "deliver"}) {
+	if !reflect.DeepEqual(req.Tools, []string{"list", "read", "grep", "glob", "note", "edit", "write", "mv", "rm", "webfetch", "deliver"}) {
 		t.Errorf("child registry is %v, want the full standard set", req.Tools)
 	}
 

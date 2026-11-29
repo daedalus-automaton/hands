@@ -82,7 +82,7 @@ func TestRunExtraToolRidesTheWorkingPhase(t *testing.T) {
 		t.Fatalf("%d stream calls, want 2", len(calls))
 	}
 	// The extra rides after the set's own tools, offered every working turn.
-	if len(calls[0].Tool) != 10 || calls[0].Tool[9] != "task" {
+	if len(calls[0].Tool) != 12 || calls[0].Tool[11] != "task" {
 		t.Errorf("first request offered %v, want the set plus task appended", calls[0].Tool)
 	}
 	// Extras are the round's, not the set's: the set itself is untouched.

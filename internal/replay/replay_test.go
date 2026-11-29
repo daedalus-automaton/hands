@@ -14,8 +14,8 @@ import (
 	"github.com/daedalus-automaton/hands/protocol"
 )
 
-// The replay surface (hands replay): stored write and edit calls ride
-// verbatim through hands' own tools against an existing empty target —
+// The replay surface (hands replay): stored write, edit, mv, and rm calls
+// ride verbatim through hands' own tools against an existing empty target —
 // byte-exact edit contract and write semantics included. Tool results and
 // text are ignored; only calls act; the report's leading status tokens are
 // the caller's parse contract, and a zero-recovery run is an error.
@@ -195,6 +195,126 @@ func TestReplayNeverCreatedIsMissing(t *testing.T) {
 	}
 }
 
+// A successful move rewrites the map: the file stands at to only — from is
+// gone, so its earlier recovery no longer holds and to carries the
+// recovered path. The run still succeeds on to's strength.
+func TestReplayMoveEmptiesFromAndFillsTo(t *testing.T) {
+	f := newFixture(t)
+	id := f.seedSession("",
+		callMsg(writeCall("w1", "a.txt", "cargo contents")),
+		callMsg(plainCall("m1", "mv", `{"from": "a.txt", "to": "b.txt"}`)),
+	)
+
+	report, err := f.run(id)
+	if err != nil {
+		t.Fatalf("replay: %v (report %q)", err, report)
+	}
+	if got := f.file("b.txt"); got != "cargo contents" {
+		t.Errorf("b.txt holds %q, want the write's content carried by the move", got)
+	}
+	if _, statErr := os.Stat(filepath.Join(f.target, "a.txt")); !os.IsNotExist(statErr) {
+		t.Errorf("a.txt still exists (stat %v), want it emptied by the move", statErr)
+	}
+	if !strings.Contains(report, "recovered b.txt\n") || !strings.Contains(report, "missing a.txt\n") {
+		t.Errorf("report %q lacks to's recovery and from's miss", report)
+	}
+	if !strings.HasSuffix(report, "1 recovered, 0 partial, 1 missing\n") {
+		t.Errorf("report %q lacks the summary line", report)
+	}
+}
+
+// A successful removal empties the path: the file it wrote is gone, so the
+// path reads missing — and with zero recovered the run errors, the
+// caller's exit-status parity.
+func TestReplayRemoveEmptiesPath(t *testing.T) {
+	f := newFixture(t)
+	id := f.seedSession("",
+		callMsg(writeCall("w1", "f.txt", "ephemeral")),
+		callMsg(plainCall("r1", "rm", `{"path": "f.txt"}`)),
+	)
+
+	report, err := f.run(id)
+	if err == nil {
+		t.Fatalf("replay with zero recovered files succeeded, want the parity error (report %q)", report)
+	}
+	if _, statErr := os.Stat(filepath.Join(f.target, "f.txt")); !os.IsNotExist(statErr) {
+		t.Errorf("f.txt still exists (stat %v), want it removed", statErr)
+	}
+	if !strings.Contains(report, "missing f.txt\n") {
+		t.Errorf("report %q lacks the missing verdict", report)
+	}
+	if strings.Contains(report, "gap ") {
+		t.Errorf("report %q declares gaps for a clean run", report)
+	}
+	if !strings.HasSuffix(report, "0 recovered, 0 partial, 1 missing\n") {
+		t.Errorf("report %q lacks the summary line", report)
+	}
+}
+
+// A failed move is a gap for both named paths, and the final verdicts read
+// the filesystem: from still stands — the move changed nothing — while to
+// is the directory that took the destination, not a regular file, so
+// missing.
+func TestReplayFailedMoveGapsBothPaths(t *testing.T) {
+	f := newFixture(t)
+	id := f.seedSession("",
+		callMsg(writeCall("w1", "sub/keep.txt", "kept")),
+		callMsg(writeCall("w2", "f.txt", "the mover")),
+		callMsg(plainCall("m1", "mv", `{"from": "f.txt", "to": "sub"}`)),
+	)
+
+	report, err := f.run(id)
+	if err != nil {
+		t.Fatalf("replay: %v (report %q)", err, report)
+	}
+	if got := f.file("f.txt"); got != "the mover" {
+		t.Errorf("f.txt holds %q, want it untouched by the failed move", got)
+	}
+	if got := f.file("sub/keep.txt"); got != "kept" {
+		t.Errorf("sub/keep.txt holds %q, want the directory's file intact", got)
+	}
+	if !strings.Contains(report, "gap f.txt ") || !strings.Contains(report, "gap sub ") {
+		t.Errorf("report %q lacks the gap lines for both named paths", report)
+	}
+	if !strings.Contains(report, "partial f.txt\n") || !strings.Contains(report, "missing sub\n") {
+		t.Errorf("report %q: from should read partial and to missing", report)
+	}
+	if !strings.HasSuffix(report, "1 recovered, 1 partial, 1 missing\n") {
+		t.Errorf("report %q lacks the summary line", report)
+	}
+}
+
+// Stored calls whose arguments decode to no path — a missing to/path —
+// report one <no-path> gap per call and claim no file in the final-status
+// lines.
+func TestReplayMalformedMoveRemoveCallsClaimNoPath(t *testing.T) {
+	f := newFixture(t)
+	id := f.seedSession("",
+		callMsg(plainCall("r1", "rm", `{}`)),
+		callMsg(plainCall("m1", "mv", `{"from": "a.txt"}`)),
+	)
+
+	report, err := f.run(id)
+	if err == nil {
+		t.Fatalf("replay with zero recovered files succeeded, want the parity error (report %q)", report)
+	}
+	if got := strings.Count(report, "gap <no-path> "); got != 2 {
+		t.Errorf("report %q declares %d <no-path> gaps, want 2", report, got)
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(report, "\n"), "\n") {
+		if strings.HasPrefix(line, "gap <no-path> ") {
+			continue
+		}
+		if line != "0 recovered, 0 partial, 0 missing" {
+			t.Errorf("report line %q claims a file status, want only <no-path> gaps and the summary", line)
+		}
+	}
+	entries, readErr := os.ReadDir(f.target)
+	if readErr != nil || len(entries) != 0 {
+		t.Errorf("target holds %v (read %v), want it empty", entries, readErr)
+	}
+}
+
 // The caller guarantees freshness: a missing target refuses and is not
 // created; a non-empty one refuses and is not touched; a file target is
 // not a directory.
@@ -364,6 +484,35 @@ func TestReplayJailHoldsForStoredEscapePaths(t *testing.T) {
 		t.Errorf("report %q: refused escapes are missing, never recovered", report)
 	}
 	if _, statErr := os.Stat(filepath.Join(filepath.Dir(f.target), "escape.txt")); !os.IsNotExist(statErr) {
+		t.Errorf("the parent directory caught an escapee (stat %v), want nothing outside the target", statErr)
+	}
+	entries, readErr := os.ReadDir(f.target)
+	if readErr != nil || len(entries) != 0 {
+		t.Errorf("target holds %v (read %v), want it empty", entries, readErr)
+	}
+}
+
+// Stored removals refuse through the tools' own jail, same as writes: a
+// secret name and a dot-dot escape land as refusal gaps and read missing —
+// nothing is touched outside the target.
+func TestReplayJailHoldsForStoredRemovePaths(t *testing.T) {
+	f := newFixture(t)
+	id := f.seedSession("",
+		callMsg(plainCall("r1", "rm", `{"path": ".env"}`)),
+		callMsg(plainCall("r2", "rm", `{"path": "../escape"}`)),
+	)
+
+	report, err := f.run(id)
+	if err == nil {
+		t.Fatalf("replay that only refused succeeded, want the parity error (report %q)", report)
+	}
+	if !strings.Contains(report, "gap .env refused (secret-file)") || !strings.Contains(report, "gap ../escape refused (dot-dot)") {
+		t.Errorf("report %q lacks the jail refusals for the stored removals", report)
+	}
+	if !strings.Contains(report, "missing .env\n") || !strings.Contains(report, "missing ../escape\n") {
+		t.Errorf("report %q: refused removals are missing, never recovered", report)
+	}
+	if _, statErr := os.Stat(filepath.Join(filepath.Dir(f.target), "escape")); !os.IsNotExist(statErr) {
 		t.Errorf("the parent directory caught an escapee (stat %v), want nothing outside the target", statErr)
 	}
 	entries, readErr := os.ReadDir(f.target)

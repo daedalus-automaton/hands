@@ -275,6 +275,25 @@ func statRegular(path string) error {
 	return nil
 }
 
+// statNamedRegular is the mv/rm source gate. Resolve has already resolved
+// the final symlink, so gating the resolved path cannot see the link and
+// mv/rm would act on the referent while the link survives; the named path
+// is checked instead, and a named symlink refuses as non-regular (§2.3).
+func statNamedRegular(r *Resolver, p string) error {
+	rel, err := r.lexical(p)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(filepath.Join(r.root, rel))
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return refuse(RefuseNonRegular, p, "%s is not a regular file — only regular files carry content", p)
+	}
+	return nil
+}
+
 // sniffBinary reports whether the first bytes of f carry a NUL — the
 // closed-vocabulary test for binary content (§2.3).
 func sniffBinary(f io.Reader) bool {
