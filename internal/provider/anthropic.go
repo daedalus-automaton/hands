@@ -46,6 +46,7 @@ func (a *anthropicWire) Stream(ctx context.Context, conv []protocol.Message, too
 		if a.cfg.Key != "" {
 			req.Header.Set("x-api-key", a.cfg.Key)
 		}
+		req.Header.Set("user-agent", "hands/"+Version)
 		return req, nil
 	}, a.parseError)
 	if err != nil {

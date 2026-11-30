@@ -21,8 +21,13 @@ import (
 
 	"github.com/daedalus-automaton/hands/internal/config"
 	"github.com/daedalus-automaton/hands/internal/logging"
-	"github.com/daedalus-automaton/hands/protocol"
+"github.com/daedalus-automaton/hands/protocol"
 )
+
+// Version is the hands self-identifier sent as User-Agent on every provider request.
+// Defaults to "dev"; overridable at build time via:
+//   -X internal/provider.Version=...
+var Version = "dev"
 
 // Tool is one function offered to the model; Schema is its JSON Schema,
 // passed through to the wire as-is (empty degrades to a bare object).

@@ -44,6 +44,9 @@ func TestOpenAIRequestShape(t *testing.T) {
 	if got := r.Header.Get("accept"); got != "text/event-stream" {
 		t.Errorf("accept %q, want text/event-stream", got)
 	}
+	if got := r.Header.Get("user-agent"); got != "hands/dev" {
+		t.Errorf("user-agent %q, want hands/dev", got)
+	}
 
 	var req struct {
 		Model         string `json:"model"`

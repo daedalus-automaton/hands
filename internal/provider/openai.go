@@ -46,6 +46,7 @@ func (o *openaiWire) Stream(ctx context.Context, conv []protocol.Message, tools 
 		if o.cfg.Key != "" {
 			req.Header.Set("authorization", "Bearer "+o.cfg.Key)
 		}
+		req.Header.Set("user-agent", "hands/"+Version)
 		return req, nil
 	}, o.parseError)
 	if err != nil {
