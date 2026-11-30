@@ -109,7 +109,6 @@ func TestAnthropicRequestShape(t *testing.T) {
 	if got := r.Header.Get("user-agent"); got != "hands/dev" {
 		t.Errorf("user-agent %q, want hands/dev", got)
 	}
-}
 
 	var req struct {
 		Model      string           `json:"model"`
