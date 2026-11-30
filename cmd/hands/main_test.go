@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/daedalus-automaton/hands/internal/version"
 )
 
 // Verb dispatch: unknown and incomplete invocations fail with the usage
@@ -214,6 +216,26 @@ func TestReadPromptStdinGate(t *testing.T) {
 	_, err = readPrompt("", nil)
 	if err == nil || !strings.Contains(err.Error(), "a prompt is required") {
 		t.Fatalf("char-device stdin: err %v, want a prompt-required error", err)
+	}
+}
+
+// The version verb: the build version on stdout, a clean exit, and a
+// usage line that advertises the verb.
+func TestRunVersion(t *testing.T) {
+	out, _, err := capture(t, func() error { return run([]string{"version"}) })
+	if err != nil {
+		t.Fatalf("run(version): %v", err)
+	}
+	if want := version.String() + "\n"; out != want {
+		t.Errorf("run(version) stdout = %q, want %q", out, want)
+	}
+
+	out, _, err = capture(t, func() error { return run([]string{"--help"}) })
+	if err != nil {
+		t.Fatalf("run(--help): %v", err)
+	}
+	if !strings.Contains(out, "hands version") {
+		t.Errorf("usage does not list the version verb: %q", out)
 	}
 }
 

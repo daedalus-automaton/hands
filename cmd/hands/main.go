@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+
+	"github.com/daedalus-automaton/hands/internal/version"
 )
 
 func main() {
@@ -40,6 +42,9 @@ func run(args []string) error {
 		return cmdSessions(args[1:])
 	case "config":
 		return runConfig(args)
+	case "version":
+		fmt.Println(version.String())
+		return nil
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 		return nil
@@ -82,6 +87,8 @@ func usage(w io.Writer) {
       List stored sessions, newest first.
   hands config init
       Write the default ~/.config/hands/config.yaml (never overwrites).
+  hands version
+      Print the build version.
 
 Configuration: ~/.config/hands/config.yaml; sessions live in
 ~/.config/hands/hands.db. Context and skills: ~/.config/hands/{context,
