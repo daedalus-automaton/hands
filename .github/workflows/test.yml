@@ -21,8 +21,14 @@ jobs:
       - name: Build
         run: go build ./...
 
-      - name: Test with coverage
-        run: go test -coverprofile=cover.out ./...
+      # make test is the single local+CI bar: the go test run (coverage
+      # profile injected via TESTFLAGS) plus the cyclomatic gate
+      # (max < 9, avg < 4, production files, baseline-scoped via
+      # .gocyclo-baseline — see the Makefile). The workflow's own gocyclo
+      # step is gone: duplicating the gate here would just allow the two
+      # copies to drift.
+      - name: Test with coverage (make test: go test + gocyclo gate)
+        run: make test TESTFLAGS=-coverprofile=cover.out
 
       # One honest metric: on this toolchain the coverprofile carries no
       # _test.go entries, so a functional/overall split would be the same
@@ -36,28 +42,6 @@ jobs:
             exit 1
           }
           echo "COVERAGE=$coverage" >> "$GITHUB_ENV"
-
-      - name: gocyclo gate (avg <= 4, max <= 10, production files)
-        run: |
-          go install github.com/fzipp/gocyclo/cmd/gocyclo@v0.6.0
-          # The gate reads production code only: -ignore drops the test
-          # files, whose table bodies are complexity by construction (red
-          # on a clean checkout when counted). It also makes the step
-          # shell-proof: gocyclo walks the tree itself instead of trusting
-          # a shell's word-split file list, and it exits 0 on a path it
-          # cannot stat, so an unquoted expansion would fail silently
-          # under a non-splitting shell. .golangci.yml mirrors the gate
-          # locally (run.tests: false).
-          gocyclo -over 10 -ignore '_test\.go$' . || {
-            echo "::error::functions above max complexity 10 — refactor, never waive"
-            exit 1
-          }
-          avg=$(gocyclo -avg-short -ignore '_test\.go$' . | tail -1)
-          echo "average complexity: $avg"
-          awk -v a="$avg" 'BEGIN { exit !(a <= 4) }' || {
-            echo "::error::average complexity $avg above 4 — refactor, never waive"
-            exit 1
-          }
 
       # The README coverage badge is self-contained: this repo's own SVG,
       # refreshed on the default branch after a green run.

@@ -1,9 +1,10 @@
-# The local quality gates (R8). gocyclo's settings are the workflow's
-# gate verbatim — same tool, same bar, production files only — so a laptop
-# run and CI agree by construction there; errcheck and staticcheck are the
-# repo's local lint posture (staticcheck at its own defaults), which the
-# workflow does not run. Tests are off: the workflow's gocyclo run
-# excludes them (-ignore; the linter has its own switch).
+# The local quality gates (R8). gocyclo's settings mirror the repo's
+# cyclomatic enforcement, which lives in `make test` (max < 9 / avg < 4,
+# baseline-scoped via .gocyclo-baseline); this lint config keeps its own
+# simpler max-10 posture for lint runs. errcheck and staticcheck are the
+# repo's local lint posture (staticcheck at its own defaults). Tests are
+# off: make test's gocyclo run excludes them (-ignore; the linter has its
+# own switch).
 #
 # Two exclusions, both naming deliberate pre-existing style, not waivers:
 # errcheck skips the fire-and-forget teardown releases (Close on response
