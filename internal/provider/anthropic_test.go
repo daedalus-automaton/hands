@@ -109,6 +109,15 @@ func TestAnthropicRequestShape(t *testing.T) {
 	if got := r.Header.Get("user-agent"); got != "hands/dev" {
 		t.Errorf("user-agent %q, want hands/dev", got)
 	}
+	if got := r.Header.Get("http-referer"); got != "https://github.com/daedalus-automaton/hands" {
+		t.Errorf("http-referer %q, want https://github.com/daedalus-automaton/hands", got)
+	}
+	if got := r.Header.Get("x-openrouter-title"); got != "hands" {
+		t.Errorf("x-openrouter-title %q, want hands", got)
+	}
+	if got := r.Header.Get("x-openrouter-categories"); got != "coding-agent" {
+		t.Errorf("x-openrouter-categories %q, want coding-agent", got)
+	}
 
 	var req struct {
 		Model      string           `json:"model"`

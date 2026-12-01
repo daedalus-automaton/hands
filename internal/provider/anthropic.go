@@ -47,6 +47,9 @@ func (a *anthropicWire) Stream(ctx context.Context, conv []protocol.Message, too
 			req.Header.Set("x-api-key", a.cfg.Key)
 		}
 		req.Header.Set("user-agent", "hands/"+Version)
+		req.Header.Set("http-referer", appReferer)
+		req.Header.Set("x-openrouter-title", appTitle)
+		req.Header.Set("x-openrouter-categories", appCategories)
 		return req, nil
 	}, a.parseError)
 	if err != nil {

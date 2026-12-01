@@ -29,6 +29,15 @@ import (
 //   -X internal/provider.Version=...
 var Version = "dev"
 
+// OpenRouter attribution headers (sent unconditionally on both faces):
+// appReferer identifies the app on openrouter.ai, appTitle is its
+// displayed title, appCategories assigns the marketplace categories.
+const (
+	appReferer    = "https://github.com/daedalus-automaton/hands"
+	appTitle      = "hands"
+	appCategories = "coding-agent"
+)
+
 // Tool is one function offered to the model; Schema is its JSON Schema,
 // passed through to the wire as-is (empty degrades to a bare object).
 type Tool struct {

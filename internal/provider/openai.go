@@ -47,6 +47,9 @@ func (o *openaiWire) Stream(ctx context.Context, conv []protocol.Message, tools 
 			req.Header.Set("authorization", "Bearer "+o.cfg.Key)
 		}
 		req.Header.Set("user-agent", "hands/"+Version)
+		req.Header.Set("http-referer", appReferer)
+		req.Header.Set("x-openrouter-title", appTitle)
+		req.Header.Set("x-openrouter-categories", appCategories)
 		return req, nil
 	}, o.parseError)
 	if err != nil {
