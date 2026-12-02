@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ func (r *runner) turn() (*protocol.Event, error) {
 	if err != nil {
 		return r.failErr(err)
 	}
+	text, calls = r.salvageTurnText(text, calls, defs)
 	if err := r.settleAssistant(text, calls); err != nil {
 		return r.fail(protocol.ClassTerminal, storeFail(err), err)
 	}
@@ -38,6 +40,56 @@ func (r *runner) turn() (*protocol.Event, error) {
 		return r.noToolTurn()
 	}
 	return r.runCalls(calls)
+}
+
+// salvageTurnText runs the turn-end native salvage: when the stream
+// carried no structured call, the text may still hold the call in the
+// model's native syntax — recovering it keeps the markup out of recorded
+// history, where later turns would imitate it. Tool-offering turns only.
+// The scanner numbers recovered calls per pass, so the session-unique ids
+// are minted here, where the runner can see the conversation: §5.3's
+// crash repair keys answeredness by CallID across the whole replayed
+// session, and a reused id would suppress a dangling call's repair and
+// wedge the session on a wire-invalid request.
+func (r *runner) salvageTurnText(text string, calls []protocol.ToolCall, defs []provider.Tool) (string, []protocol.ToolCall) {
+	if len(calls) > 0 || len(defs) == 0 {
+		return text, calls
+	}
+	if salvaged, residual := salvageNativeCalls(text, nameIn(defs)); len(salvaged) > 0 {
+		base := r.nativeFloor()
+		for i := range salvaged {
+			salvaged[i].ID = fmt.Sprintf("native_%d", base+i+1)
+		}
+		return residual, salvaged
+	}
+	return text, calls
+}
+
+// nativeFloor reports the highest native_<n> suffix recorded anywhere in
+// the conversation — earlier turns of this round and rows replayed from
+// the store alike — so the next salvage numbers its calls past every id
+// the session has ever minted, across turns and across a resume.
+func (r *runner) nativeFloor() int {
+	top := 0
+	for _, m := range r.conv {
+		for _, c := range m.Calls {
+			if n, ok := nativeIDNum(c.ID); ok && n > top {
+				top = n
+			}
+		}
+	}
+	return top
+}
+
+// nativeIDNum parses a synthesized salvage id's number; every other call
+// id — provider-minted or the wire's missing-id synthesis — reports false.
+func nativeIDNum(id string) (int, bool) {
+	num, ok := strings.CutPrefix(id, "native_")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(num)
+	return n, err == nil
 }
 
 // prepare projects the conversation for the provider (prune §2.4), folds
