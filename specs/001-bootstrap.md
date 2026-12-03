@@ -78,7 +78,7 @@ The model's only hands. Default posture: the **full set — read/write included*
 ### 2.6 Loop policy
 
 - **No-tool-call tolerance:** 2 consecutive turns without a tool call get a reminder; then the round fails with a declared no-delivery error.
-- **Delivery validation:** structural check against an expected schema; one free correction round listing the violations; second violation fails the round. Accepted-with-violations is reported as an event for the caller to decide.
+- **Delivery validation:** structural check against an expected schema; a violation is alert-only — one warning event, and the round closes `partial` with the parseable payload salvaged; a repeated violation does not escalate. Only the delivery tool refusing its arguments twice fails the round (`delivery-invalid`).
 
 Roles and verdicts are the caller's: the caller names rounds, supplies the delivery schema (which may demand a verdict shape), and parses the delivery itself. hands validates structure and nothing more; concurrency across rounds is the caller running `loop.Run` multiple times.
 
@@ -354,7 +354,7 @@ Ordered steps:
 5. `internal/tools`: resolver (§2.3), read set + notebook + delivery; `edit`/`write`; `webfetch` (x/net extraction).
 6. `internal/session`: schema of §2.2, WAL, UUIDv7 keys, `seq`, compaction rows.
 7. `internal/context`: harness pre-prompt (minimal, §2.9), global/local pre-fill, skills index + jail extension, `context.import` per D6/D7, minimal repo map (D8); fixed assembly order in one function so the prefix-stability rule has a single owner.
-8. `internal/loop`: conversation loop — budgets, warnings, pruning projection, livelock ×3, no-tool tolerance, delivery validation + one correction round, closing phase (`WithoutCancel`).
+8. `internal/loop`: conversation loop — budgets, warnings, pruning projection, livelock ×3, no-tool tolerance, delivery validation with alert-only violations, closing phase (`WithoutCancel`).
 9. `cmd/hands`: `round`, `resume`, `export`, `sessions`, `config init` — flat verbs; `round` derives the worktree from the process cwd (§2.3); the prompt by argument, `-f`, or piped stdin (§5); `--read-only` opts the tool set down (§2.3); readable text by default, `--format json` for the protocol event stream (D9).
 10. `internal/serve` + `cmd/hands serve`: the §5.1 WebSocket transport — `start`/`cancel`/`attach` envelope over `coder/websocket`, per-round event buffering keyed by `round_id`+`seq`, unix socket only (`~/.config/hands/hands.sock`, filesystem-permission auth).
 

@@ -743,13 +743,67 @@ func TestRunUnknownToolCallIsResultText(t *testing.T) {
 	}
 }
 
-// The first schema-violating delivery earns one free correction round
-// naming the violations; the corrected second one delivers (§2.6).
-func TestRunDeliveryCorrectionRound(t *testing.T) {
+// A schema-violating delivery never fails the round and earns no
+// correction round: one warning names the violations, the parseable
+// payload is salvaged, and the round closes partial with it (§2.6).
+func TestRunViolatingDeliveryClosesPartial(t *testing.T) {
 	h := newHarness(t)
 	p := newFakeProvider(0, 0,
 		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c1", `{"summary": 123}`)}},
-		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c2", `{"summary": "fixed"}`)}},
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c2", `{"summary": "never reached"}`)}},
+	)
+	req := testRequest(h.worktree, "deliver properly")
+	res := runRound(h, nil, p, req, Knobs{})
+
+	assertStream(t, res, req.RoundID)
+	term := terminalOf(t, res)
+	if term.Kind != protocol.EventPartial {
+		t.Fatalf("terminal %s (err %v), want partial — a violating delivery is alert-only, never a failure", term.Kind, res.err)
+	}
+	if res.err != nil {
+		t.Fatalf("partial round returned error %v", res.err)
+	}
+	payload, ok := term.Payload.(protocol.PartialPayload)
+	if !ok {
+		t.Fatalf("partial payload is %T", term.Payload)
+	}
+	if !strings.Contains(string(payload.Payload), "123") {
+		t.Errorf("partial payload %s lost the violating delivery", payload.Payload)
+	}
+	if !strings.Contains(payload.Reason, "delivery accepted with violations") ||
+		!strings.Contains(payload.Reason, "payload.summary is not a string") {
+		t.Errorf("partial reason %q does not name the violations", payload.Reason)
+	}
+
+	warns := 0
+	for _, ev := range res.events {
+		if w, ok := ev.Payload.(protocol.WarningPayload); ok && strings.Contains(w.Message, "accepted with violations") {
+			warns++
+			if !strings.Contains(w.Message, "payload.summary is not a string") {
+				t.Errorf("violation warning %q does not name the schema breach", w.Message)
+			}
+		}
+	}
+	if warns != 1 {
+		t.Errorf("%d violation warnings, want exactly one declared alert", warns)
+	}
+
+	// No correction round: the round closed on the first delivery, and the
+	// scripted second turn was never consumed — the model was never asked
+	// to resubmit.
+	if got := len(p.recorded()); got != 1 {
+		t.Errorf("%d stream calls, want 1 — no correction round on a violating delivery", got)
+	}
+}
+
+// The delivery tool refusing its arguments is one free retry: the reason
+// rides the tool result, the round carries on, and the corrected second
+// attempt delivers (§2.6).
+func TestRunDeliveryRefusalEarnsFreeRetry(t *testing.T) {
+	h := newHarness(t)
+	p := newFakeProvider(0, 0,
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c1", "")}},
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c2", `{"summary": "second shape"}`)}},
 	)
 	req := testRequest(h.worktree, "deliver properly")
 	res := runRound(h, nil, p, req, Knobs{})
@@ -757,26 +811,29 @@ func TestRunDeliveryCorrectionRound(t *testing.T) {
 	assertStream(t, res, req.RoundID)
 	term := terminalOf(t, res)
 	if term.Kind != protocol.EventDelivered {
-		t.Fatalf("terminal %s (err %v), want delivered after the correction", term.Kind, res.err)
+		t.Fatalf("terminal %s (err %v), want delivered after the free retry", term.Kind, res.err)
 	}
-	calls := p.recorded()
-	if len(calls) != 2 {
-		t.Fatalf("%d stream calls, want 2", len(calls))
+	if got := len(p.recorded()); got != 2 {
+		t.Errorf("%d stream calls, want 2 — the refusal must earn the retry turn", got)
 	}
-	correction := calls[1].Conv[len(calls[1].Conv)-1]
-	if correction.Kind != protocol.MessageUser ||
-		!strings.Contains(correction.Text, "does not match the schema") ||
-		!strings.Contains(correction.Text, "Call deliver again") {
-		t.Errorf("correction message %+v does not teach the fix", correction)
+	var refusal string
+	for _, ev := range res.events {
+		if r, ok := ev.Payload.(protocol.ToolResultPayload); ok && r.CallID == "c1" {
+			refusal = r.Text
+		}
+	}
+	if !strings.HasPrefix(refusal, "error:") {
+		t.Errorf("refused delivery result %q does not speak the error vocabulary", refusal)
 	}
 }
 
-// The second violating delivery fails the round declared (§2.6).
-func TestRunDeliveryInvalidTwiceFails(t *testing.T) {
+// The delivery tool refusing its arguments twice fails the round declared
+// delivery-invalid — the round's only delivery death (§2.6).
+func TestRunDeliveryRejectedTwiceFails(t *testing.T) {
 	h := newHarness(t)
 	p := newFakeProvider(0, 0,
-		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c1", `{"summary": 123}`)}},
-		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c2", `{"summary": 456}`)}},
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c1", "")}},
+		fakeTurn{Calls: []protocol.ToolCall{deliverCall("c2", "")}},
 	)
 	req := testRequest(h.worktree, "deliver properly")
 	res := runRound(h, nil, p, req, Knobs{})
@@ -784,14 +841,14 @@ func TestRunDeliveryInvalidTwiceFails(t *testing.T) {
 	assertStream(t, res, req.RoundID)
 	term := terminalOf(t, res)
 	if term.Kind != protocol.EventFailed {
-		t.Fatalf("terminal %s, want failed", term.Kind)
+		t.Fatalf("terminal %s (err %v), want failed", term.Kind, res.err)
 	}
 	payload := failedPayload(t, term)
 	if payload.Class != protocol.ClassDelivery {
 		t.Fatalf("failure class %q, want delivery-invalid", payload.Class)
 	}
-	if !strings.Contains(payload.Reason, "again") {
-		t.Errorf("reason %q does not say this was the second violation", payload.Reason)
+	if !strings.Contains(payload.Reason, "rejected twice") {
+		t.Errorf("reason %q does not say the arguments were rejected twice", payload.Reason)
 	}
 }
 
@@ -887,9 +944,15 @@ func TestRunClosingAcceptsViolatingDelivery(t *testing.T) {
 	if term.Kind != protocol.EventPartial {
 		t.Fatalf("terminal %s (err %v), want partial", term.Kind, res.err)
 	}
+	if res.err != nil {
+		t.Fatalf("partial round returned error %v", res.err)
+	}
 	payload := term.Payload.(protocol.PartialPayload)
 	if !strings.Contains(string(payload.Payload), "5") {
 		t.Errorf("partial payload %s lost the violating delivery", payload.Payload)
+	}
+	if !strings.Contains(payload.Reason, "token budget exhausted") {
+		t.Errorf("partial reason %q does not name the brake — the brake outranks the violations", payload.Reason)
 	}
 	var warned bool
 	for _, ev := range res.events {

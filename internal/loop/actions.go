@@ -13,8 +13,8 @@ import (
 )
 
 // Tool-side behavior (§2.3, §2.5, §2.6): execution, refusal-aware
-// livelock detection, the stalled strike cap, delivery validation with one
-// free correction, the notebook re-injection, and the no-tool-call
+// livelock detection, the stalled strike cap, delivery validation with
+// alert-only violations, the notebook re-injection, and the no-tool-call
 // tolerance.
 
 // runCalls executes one turn's tool calls in order. The delivery call is
@@ -161,10 +161,10 @@ func callHash(call protocol.ToolCall) string {
 }
 
 // afterDelivery decides the round's exit for a delivery call (§2.6): the
-// payload is validated against the caller's schema, with one free
-// correction round listing the violations; the second violation fails the
-// round. A braked round takes what it can get — a closing delivery is
-// accepted with a declared warning when it still violates.
+// payload is validated against the caller's schema; a violation is
+// alert-only — one warning, the parseable payload salvaged, and the
+// round closes partial. A braked round closes partial likewise, with the
+// brake named.
 func (r *runner) afterDelivery(result string) (*protocol.Event, error) {
 	if !strings.HasPrefix(result, "delivered") {
 		// The delivery tool refused the arguments; its reason rode the
@@ -178,28 +178,21 @@ func (r *runner) afterDelivery(result string) (*protocol.Event, error) {
 	}
 	payload, _ := r.set.Delivery.Payload()
 	violations := validatePayload(payload, r.req.Delivery.Schema)
-	if r.closing != "" {
-		if len(violations) > 0 {
-			msg := "[hands]: delivery accepted with violations: " + strings.Join(violations, "; ")
-			r.emit(r.event(protocol.EventWarning, protocol.WarningPayload{Message: msg}))
-		}
-		return r.partial(protocol.PartialPayload{Payload: payload, Reason: r.closing}), nil
-	}
-	if len(violations) == 0 {
+	if len(violations) == 0 && r.closing == "" {
 		return r.delivered(protocol.DeliveredPayload{Payload: payload}), nil
 	}
-	if r.deliveryUsed {
-		return r.fail(protocol.ClassDelivery, "the delivery violates the schema again: "+strings.Join(violations, "; "),
-			fmt.Errorf("delivery invalid twice: %w", protocol.ErrTerminal))
+	if len(violations) > 0 {
+		msg := "[hands]: delivery accepted with violations: " + strings.Join(violations, "; ")
+		r.emit(r.event(protocol.EventWarning, protocol.WarningPayload{Message: msg}))
 	}
-	r.deliveryUsed = true
-	correction := "[hands]: the delivery payload does not match the schema:\n- " +
-		strings.Join(violations, "\n- ") + "\nCall " + r.deliverName + " again with a corrected payload."
-	if err := r.record(protocol.Message{Kind: protocol.MessageUser, Text: correction}); err != nil {
-		ev, ferr := r.fail(protocol.ClassTerminal, storeFail(err), err)
-		return ev, ferr
+	if r.closing != "" {
+		return r.partial(protocol.PartialPayload{Payload: payload, Reason: r.closing}), nil
 	}
-	return nil, nil
+	// A violating delivery never fails the round: no correction round, no
+	// resubmission, and a repeat violation does not escalate — the
+	// salvaged payload is the round's declared value.
+	return r.partial(protocol.PartialPayload{Payload: payload,
+		Reason: "delivery accepted with violations: " + strings.Join(violations, "; ")}), nil
 }
 
 // reinjectPad re-injects the notebook after any bump (§2.3): the previous

@@ -1,8 +1,9 @@
 // Package loop is the conversation loop — the whole agent (§2.4–§2.8,
 // step 8): budgets and brakes, the pruning projection, repetition-tail
 // cropping, window preflight, auto-compaction at a context fraction,
-// livelock, the stalled strike cap, no-tool tolerance, delivery validation
-// with one free correction, the closing phase on a non-cancellable
+// livelock, the stalled strike cap, no-tool tolerance, delivery
+// validation with alert-only violations, the closing phase on a
+// non-cancellable
 // context, cooperative cancellation, stream-silence liveness, and the
 // typed event stream with exactly one terminal event. It is a plain
 // synchronous function driven by the caller's goroutine (§3.3); its only
@@ -152,7 +153,7 @@ type runner struct {
 	lockKey      string
 	lockRun      int
 	pendingWarn  string
-	deliveryUsed bool // the free correction round (§2.6) is spent
+	deliveryUsed bool // the free retry on a refused delivery (§2.6) is spent
 	deliverName  string
 }
 
