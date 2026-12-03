@@ -9,9 +9,7 @@ import (
 	"syscall"
 
 	"github.com/daedalus-automaton/hands/internal/loop"
-	"github.com/daedalus-automaton/hands/internal/provider"
 	"github.com/daedalus-automaton/hands/internal/serve"
-	"github.com/daedalus-automaton/hands/internal/session"
 )
 
 // cmdServe runs the WebSocket transport (verb `serve`, §5.1): the same
@@ -23,23 +21,23 @@ import (
 // closing window — then flushes every rider's queue and removes the
 // socket; sessions persist in the store, so callers resume by UUID (§5.3).
 func cmdServe(args []string) error {
+	// The server survives its caller by default: an ignored SIGPIPE turns
+	// a dead caller's pipe into swallowed EPIPE on the operator's stderr,
+	// never a mid-round death; rounds run to their own terminals.
+	signal.Ignore(syscall.SIGPIPE)
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	dieWithCaller := fs.Bool("die-with-caller", false, "Linux: end the server when the direct parent process dies (kernel PR_SET_PDEATHSIG)")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := optInDeath(*dieWithCaller); err != nil {
 		return err
 	}
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
 	}
-	p, err := provider.New(cfg.Provider, nil)
-	if err != nil {
-		return err
-	}
-	path, err := session.DefaultPath()
-	if err != nil {
-		return err
-	}
-	store, err := session.Open(path)
+	p, store, err := wireRound(cfg)
 	if err != nil {
 		return err
 	}

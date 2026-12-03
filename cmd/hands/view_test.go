@@ -1,10 +1,22 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
+	"github.com/daedalus-automaton/hands/internal/config"
+	"github.com/daedalus-automaton/hands/internal/loop"
+	"github.com/daedalus-automaton/hands/internal/provider"
+	"github.com/daedalus-automaton/hands/internal/session"
+	"github.com/daedalus-automaton/hands/internal/tools"
 	"github.com/daedalus-automaton/hands/protocol"
 )
 
@@ -137,5 +149,70 @@ func TestViewerFinishFailedIsAnError(t *testing.T) {
 
 	if err := v.finish(protocol.Event{Kind: protocol.EventStarted}); err == nil {
 		t.Fatal("finish of a non-terminal event succeeded")
+	}
+}
+
+// epiper is a writer whose pipe has closed: every write fails with EPIPE,
+// the error a dead caller's pipe delivers once the survive posture turned
+// the runtime's SIGPIPE kill into a swallowed write error (D1).
+type epiper struct{}
+
+func (epiper) Write(p []byte) (int, error) { return 0, syscall.EPIPE }
+
+// The survive posture (D1): a viewer whose stdout and stderr are dead
+// pipes must not take the round down. The event face's writes are
+// best-effort and swallowed mid-round, the loop runs to its own terminal,
+// and the work lands in the store for later collection. The only EPIPE
+// left surfaces after the round — finish's payload write — where the
+// caller's exit code owns it.
+func TestViewerDeadPipeLetsTheRoundFinish(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sseDeliverReply(`{"summary": "done"}`))
+	}))
+	defer srv.Close()
+
+	worktree := t.TempDir()
+	store, err := session.Open(filepath.Join(t.TempDir(), "hands.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	set, err := tools.New(worktree, cliDelivery())
+	if err != nil {
+		t.Fatalf("tool set: %v", err)
+	}
+	p, err := provider.New(config.Provider{Type: "anthropic", Model: "m-test", URL: srv.URL, ContextTokens: 10000}, nil)
+	if err != nil {
+		t.Fatalf("provider: %v", err)
+	}
+
+	v := &viewer{out: epiper{}, progress: epiper{}}
+	req := protocol.Request{
+		RoundID:  session.NewUUID(),
+		Worktree: worktree,
+		Prompt:   "work",
+		Delivery: cliDelivery(),
+	}
+	term, err := loop.Run(context.Background(), p, store, set, req, loop.Knobs{}, v.event)
+	if err != nil {
+		t.Fatalf("round with dead pipes: %v", err)
+	}
+	if term.Kind != protocol.EventDelivered {
+		t.Fatalf("terminal %s, want delivered — a dead pipe must not kill the round", term.Kind)
+	}
+
+	// The work landed in the store, the survive posture's whole point.
+	rows, err := store.List(context.Background())
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("%d sessions stored, want the finished round", len(rows))
+	}
+
+	finErr := v.finish(term)
+	if !errors.Is(finErr, syscall.EPIPE) {
+		t.Errorf("finish error %v, want the broken pipe", finErr)
 	}
 }

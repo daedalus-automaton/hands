@@ -28,16 +28,15 @@ func run(args []string) error {
 	case "round":
 		return cmdRound(args[1:], "")
 	case "resume":
-		if len(args) < 2 {
-			return fmt.Errorf("usage: hands resume <uuid-or-alias> [-f prompt.md] [--format json] [prompt words...]")
-		}
-		return cmdRound(args[2:], args[1])
+		return cmdResume(args)
 	case "export":
 		return cmdExport(args[1:])
 	case "replay":
 		return cmdReplay(args[1:])
 	case "serve":
 		return cmdServe(args[1:])
+	case "cancel":
+		return cmdCancel(args[1:])
 	case "sessions":
 		return cmdSessions(args[1:])
 	case "config":
@@ -54,6 +53,15 @@ func run(args []string) error {
 	}
 }
 
+// cmdResume dispatches verb resume: the session token, then the round
+// flags and prompt, forwarded to the same round command.
+func cmdResume(args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("usage: hands resume <uuid-or-alias> [-f prompt.md] [--format json] [prompt words...]")
+	}
+	return cmdRound(args[2:], args[1])
+}
+
 // runConfig dispatches the config verb's subcommand.
 func runConfig(args []string) error {
 	if len(args) >= 2 && args[1] == "init" {
@@ -66,11 +74,13 @@ func runConfig(args []string) error {
 func usage(w io.Writer) {
 	fmt.Fprint(w, `hands — an agentic harness
 
-  hands round [-f prompt.md] [-a name] [--compact-frac f] [--format text|json] [prompt words...]
+  hands round [-f prompt.md] [-a name] [--compact-frac f] [--format text|json] [--die-with-caller] [prompt words...]
       Run one round; the process's working directory is the worktree.
       The prompt comes from the remaining words, -f, or piped stdin.
       -a names the fresh session (its alias, usable beside the uuid).
-  hands resume <uuid-or-alias> [-f prompt.md] [-a name] [--compact-frac f] [--format text|json] [prompt words...]
+      The round survives a dead caller by default (an ignored SIGPIPE);
+      --die-with-caller arms the Linux parent-death signal instead.
+  hands resume <uuid-or-alias> [-f prompt.md] [-a name] [--compact-frac f] [--format text|json] [--die-with-caller] [prompt words...]
       Continue a stored session with a new prompt (words, -f, or piped
       stdin); -a sets the session's alias.
   hands export <uuid-or-alias>
@@ -81,8 +91,11 @@ func usage(w io.Writer) {
       first token; --db is a store copy, opened read-only). The report
       prints recovered/partial/missing per path; the exit is nonzero
       when nothing was recovered.
-  hands serve
+  hands serve [--die-with-caller]
       Serve rounds over WebSocket on ~/.config/hands/hands.sock.
+  hands cancel <round-id>
+      Kill one serve-hosted round through the serve socket; prints the
+      round's terminal event, or the reject that answered instead.
   hands sessions
       List stored sessions, newest first.
   hands config init

@@ -637,7 +637,8 @@ func TestServeAttachReplaysFromCursorAndRidesLive(t *testing.T) {
 
 // A finished round's buffer is the attach key for the server's lifetime:
 // a late attach replays the whole round, a cursor splits it, and at or
-// past the end is a mistake. Cancel on a done round is a silent no-op.
+// past the end is a mistake. Cancel on a done round answers a typed
+// reject — outcomes are never silent (§5.1).
 func TestServeLateAttachReplaysFinishedRound(t *testing.T) {
 	env := newEnv(t,
 		fakeTurn{Calls: []protocol.ToolCall{readCall("notes.txt")}},
@@ -681,9 +682,10 @@ func TestServeLateAttachReplaysFinishedRound(t *testing.T) {
 	sendFrame(t, connE, attachFrame("done-1", cursor(n-1)))
 	expectSilence(t, connE, 300*time.Millisecond, "cursor at the last event")
 
-	// A done round is already in the state cancel asks for: no answer.
+	// A done round is already in the state cancel asks for: the answer is
+	// the typed reject, never a silent no-op (§5.1).
 	sendFrame(t, connA, cancelFrame("done-1"))
-	expectSilence(t, connA, 300*time.Millisecond, "cancel of a done round")
+	expectReject(t, connA, "done-1", "already finished")
 }
 
 // Riding a round twice on one connection is a mistake; the round keeps
@@ -750,7 +752,8 @@ func TestServeMultiplexesRoundsOnOneConnection(t *testing.T) {
 }
 
 // cancel is a cooperative kill whose answer is the round's own terminal
-// event — class killed (§2.8) — and a finished round stays silent.
+// event — class killed (§2.8) — and the reason names the trigger (D5): a
+// cancel request is labeled as itself, not as an unknown caller death.
 func TestServeCancelRoutesKilledTerminal(t *testing.T) {
 	env := newEnv(t, fakeTurn{Block: true})
 	conn := dialWS(t, env.sock)
@@ -767,6 +770,9 @@ func TestServeCancelRoutesKilledTerminal(t *testing.T) {
 	}
 	if class := payloadField(t, term, "class").(string); class != "killed" {
 		t.Fatalf("terminal class %q, want killed (§2.8)", class)
+	}
+	if reason := payloadField(t, term, "reason").(string); !strings.Contains(reason, "canceled by a cancel request") {
+		t.Fatalf("terminal reason %q, want it to name the cancel request", reason)
 	}
 }
 
@@ -815,6 +821,9 @@ func TestServeShutdownKillsRoundsAndRefusesLateStarts(t *testing.T) {
 	if class := payloadField(t, term, "class").(string); class != "killed" {
 		t.Fatalf("terminal class %q, want killed", class)
 	}
+	if reason := payloadField(t, term, "reason").(string); !strings.Contains(reason, "server shutting down") {
+		t.Fatalf("terminal reason %q, want it to name the shutdown", reason)
+	}
 
 	// Serve has returned: the stopping mark is long past, so the refusal
 	// below is deterministic. connB rides nothing, so the flush leaves it
@@ -836,7 +845,9 @@ func TestServeShutdownKillsRoundsAndRefusesLateStarts(t *testing.T) {
 // Buffers are bounded (R2): past keepBuffers finished rounds the oldest
 // buffers are released, and a late attach to one answers the recovery
 // path — typed "no longer kept", distinct from a bad round id — while the
-// newest keepBuffers still replay whole.
+// newest keepBuffers still replay whole. A cancel naming an evicted id
+// answers the same recovery truth — "already finished, buffer evicted" —
+// never conflated with an unknown round.
 func TestServeEvictedBufferAnswersRecoveryPath(t *testing.T) {
 	const rounds = 66 // keepBuffers + 2: exactly the two oldest are gone
 	turns := make([]fakeTurn, rounds)
@@ -879,6 +890,12 @@ func TestServeEvictedBufferAnswersRecoveryPath(t *testing.T) {
 	}
 	waitEvicted("evict-0")
 	waitEvicted("evict-1")
+
+	// A cancel naming an evicted round's id answers typed: already
+	// finished, buffer gone — not the unknown-round reject.
+	cEv := dialWS(t, env.sock)
+	sendFrame(t, cEv, cancelFrame("evict-0"))
+	expectReject(t, cEv, "evict-0", "already finished, buffer evicted")
 
 	// The oldest kept buffer — the boundary of the newest keepBuffers —
 	// still replays the whole round.

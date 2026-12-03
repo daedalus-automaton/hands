@@ -22,16 +22,20 @@ term, err := hands.Run(ctx, provider, store, toolSet, protocol.Request{...}, han
 ## CLI
 
 ```text
-hands round [-f prompt.md] [--format text|json] [prompt words...]
-hands resume <uuid> [-f prompt.md] [--format text|json] [prompt words...]
+hands round [-f prompt.md] [--format text|json] [--die-with-caller] [prompt words...]
+hands resume <uuid> [-f prompt.md] [--format text|json] [--die-with-caller] [prompt words...]
 hands export <uuid>
 hands sessions
-hands serve
+hands serve [--die-with-caller]
+hands cancel <round-id>
 hands config init
 ```
 
 - `hands round` runs one round with the process's working directory as the worktree — called from a folder, hands reads that folder (§2.3). The prompt comes from the remaining words, `-f`, or piped stdin (read only when piped, never a TTY); the words and `-f` together are a usage error. Exit code 0 on `delivered`/`partial`, 1 on `failed`.
 - `hands resume <uuid>` continues a stored session in a new process; the prompt rides the same three channels as `round`, and the model sees the full replayed history.
+- Survive by default: a round or server outlives its caller. The Go runtime would otherwise kill the process on SIGPIPE to stdout/stderr the moment the caller's pipe closed — losing the work since the last persisted message — so `round`, `resume`, and `serve` ignore SIGPIPE and run to their own terminal, landing in the store for later collection (`hands export`, `hands resume`, or a serve reattach). `export`, `replay`, and `sessions` keep the default death so the Unix `| head` contract holds. Death is opt-in: `--die-with-caller` arms the kernel's parent-death signal (`prctl(PR_SET_PDEATHSIG, SIGTERM)`), ending the process the instant its direct parent dies, through the same graceful terminal a Ctrl-C takes. Linux only — the flag refuses elsewhere — and a caller that dies mid-startup is an error, never a parentless round.
+- A surviving round finishes blind into the store. A caller that resumes over the same session instead of reattaching or collecting creates two drivers on one conversation: collect, reattach, or pass `--die-with-caller`.
+- `hands cancel <round-id>` kills one serve-hosted round through the serve socket — the CLI face of the websocket `cancel` op. It dials `~/.config/hands/hands.sock`, rides the round, and exits 0 printing the round's terminal event (kind, class, reason); a round already finished exits 0 with `round already finished: <kind>`; an unknown round, an evicted buffer, or any other reject exits nonzero with the reject's reason; a missing round-id exits nonzero with the usage line.
 - Text mode (default) prints readable progress to stderr — session token, tool calls and results, usage, warnings — and the delivery payload as indented JSON on stdout. `--format json` writes the exact `protocol.Event` stream to stdout, one JSON object per line, and nothing else on stdout (D9).
 - `hands export <uuid>` prints the session's store rows as JSONL — the grep/probe lens over the durable truth (§2.2).
 - `hands sessions` lists stored sessions, newest first, with message counts.
@@ -50,7 +54,7 @@ Caller → hands frames (the envelope is versioned: `v` names the caller's versi
 ```
 
 - `start` runs one round on the connection that sent it and streams its events from the first. `round_id` is caller-minted and cannot be reused within the serve process's lifetime — a round's buffer is the attach key (§5.3).
-- `cancel` cooperatively kills a live round; the round's own `failed` terminal is the answer (the vocabulary has no ack frames). Canceling a finished round is a silent no-op.
+- `cancel` cooperatively kills a live round; the round's own `failed` terminal is the answer (the vocabulary has no ack frames), and its reason names the trigger: `canceled by a cancel request`. Outcomes are typed, never silent: canceling a finished round answers a `failed` event saying so (`already finished`), a cancel naming an evicted round's id answers `already finished, buffer evicted` (the newest 64 evicted ids are remembered, like attach), and an unknown round answers `no such round` — each a connection-local `failed` event with `seq` `-1`.
 - `attach` re-rides a round from a cursor: it replays every buffered event with `seq > after_seq` (omitted or `-1` = from the first), then rides live. The newest 64 finished rounds keep their in-memory buffers, terminal included, so a late attach gets the whole round; older buffers are evicted to keep a live daemon's memory bounded, and attaching to an evicted round answers "buffer no longer kept" — itself remembered only for the newest 64 evicted rounds, so an id evicted from even that answers "no such round" — re-drive through the session UUID (`session` on a new `start`) instead, the same path a serve restart sends you down (§5.3).
 
 Hands → caller frames: `{"op":"event","event":{...protocol.Event...}}` — exactly one terminal event last, as everywhere.
@@ -58,7 +62,7 @@ Hands → caller frames: `{"op":"event","event":{...protocol.Event...}}` — exa
 - Backpressure never blocks a round: each connection has its own bounded outbound queue, and a consumer that falls too far behind is disconnected — it reattaches with its cursor to receive the gap.
 - Control-plane mistakes — unknown round, cursor past the round's end, reused or missing `round_id`, unknown op, an unparseable frame — arrive as connection-local `failed` events with `seq` `-1`; they are never buffered into a round's history.
 - Liveness is two layers: WebSocket ping/pong per connection (a missed pong drops the connection), stream-silence per round unchanged (§2.8).
-- Shutdown on SIGINT/SIGTERM cancels live rounds through their terminal events and waits for them — a braked round runs out its own closing window — then flushes every connected rider's queue (bounded: a rider that cannot read within the grace loses its tail and reattaches for the gap) before dropping the connections and removing the socket; sessions persist in `hands.db`, so callers resume by UUID (§5.3).
+- Shutdown on SIGINT/SIGTERM cancels live rounds through their terminal events — each reason reading `server shutting down` — and waits for them — a braked round runs out its own closing window — then flushes every connected rider's queue (bounded: a rider that cannot read within the grace loses its tail and reattaches for the gap) before dropping the connections and removing the socket; sessions persist in `hands.db`, so callers resume by UUID (§5.3).
 
 ## Configuration
 

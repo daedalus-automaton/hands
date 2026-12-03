@@ -951,6 +951,11 @@ func TestRunKilledWhileStreamSilent(t *testing.T) {
 	if payload.Class != protocol.ClassKilled {
 		t.Fatalf("failure class %q, want killed", payload.Class)
 	}
+	// A plain cancellation names no caller: the reason is the in-process
+	// truth, not a guessed "canceled by the caller" (D5).
+	if !strings.Contains(payload.Reason, "terminated by signal") {
+		t.Errorf("failure reason %q, want the plain-cancel default label", payload.Reason)
+	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("cancellation took %s to surface", elapsed)
 	}

@@ -331,7 +331,7 @@ func (r *runner) drive() (protocol.Event, error) {
 	for {
 		if r.closing == "" {
 			if err := r.ctx.Err(); err != nil {
-				ev, ferr := r.fail(protocol.ClassKilled, "canceled by the caller: "+err.Error(), fmt.Errorf("%w: %w", errKilled, err))
+				ev, ferr := r.fail(protocol.ClassKilled, cancelReason(r.ctx)+": "+err.Error(), fmt.Errorf("%w: %w", errKilled, err))
 				return *ev, ferr
 			}
 			if reason := r.budget.brake(); reason != "" {
@@ -374,6 +374,19 @@ func (r *runner) fail(class, reason string, cause error) (*protocol.Event, error
 	return &ev, fmt.Errorf("hands: %s: %w", reason, cause)
 }
 
+// cancelReason names a cooperative kill's trigger: a cause the caller set
+// on the context (context.WithCancelCause) becomes the reason verbatim —
+// the serve transport labels a cancel request and a server shutdown apart
+// — while a plain cancellation is "terminated by signal", the factual
+// truth in-process: which signal source sent SIGTERM is unknowable here,
+// and claiming a caller canceled would be a guess.
+func cancelReason(ctx context.Context) string {
+	if cause := context.Cause(ctx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause.Error()
+	}
+	return "terminated by signal"
+}
+
 // failErr classifies a provider- or store-shaped error and fails with its
 // taxonomy class (§2.1).
 func (r *runner) failErr(cause error) (*protocol.Event, error) {
@@ -381,7 +394,7 @@ func (r *runner) failErr(cause error) (*protocol.Event, error) {
 	case errors.Is(cause, errStuck):
 		return r.fail(protocol.ClassStuck, "no stream activity for "+streamSilence.String(), fmt.Errorf("%w: %w", cause, protocol.ErrTerminal))
 	case errors.Is(cause, errKilled):
-		return r.fail(protocol.ClassKilled, "canceled by the caller", fmt.Errorf("%w: %w", cause, protocol.ErrTerminal))
+		return r.fail(protocol.ClassKilled, cancelReason(r.ctx), fmt.Errorf("%w: %w", cause, protocol.ErrTerminal))
 	case r.closing != "" && errors.Is(cause, context.DeadlineExceeded):
 		return r.fail(protocol.ClassBudget, "the closing window expired before a delivery", fmt.Errorf("%s: %w", r.closing, protocol.ErrTerminal))
 	}

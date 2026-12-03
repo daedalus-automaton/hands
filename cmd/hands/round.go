@@ -29,8 +29,20 @@ import (
 // the viewer (D9). The loop is the same one module consumers call
 // in-process.
 func cmdRound(args []string, resume string) error {
+	// The round survives its caller by default: the Go runtime would
+	// otherwise kill the process on SIGPIPE to fd 1/2 mid-round the
+	// moment the caller's pipe closed, losing the work since the last
+	// persisted message. Ignored, the viewer's best-effort writes turn
+	// the dead pipe into swallowed EPIPE and the round runs to its own
+	// terminal, landing in the store.
+	signal.Ignore(syscall.SIGPIPE)
 	prompt, format, overrides, err := parseRound(args)
 	if err != nil {
+		return err
+	}
+	// Death is opt-in and kernel-armed, before any setup: the parent's
+	// death must kill this process, not merely the pipe to it.
+	if err := optInDeath(overrides.dieWithCaller); err != nil {
 		return err
 	}
 	cfg, err := loadConfig()
@@ -46,37 +58,21 @@ func cmdRound(args []string, resume string) error {
 	if overrides.compactFrac != 0 {
 		cfg.Run.CompactFrac = overrides.compactFrac
 	}
-	p, err := provider.New(cfg.Provider, nil)
-	if err != nil {
-		return err
-	}
-	worktree, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	path, err := session.DefaultPath()
-	if err != nil {
-		return err
-	}
-	store, err := session.Open(path)
+	p, store, err := wireRound(cfg)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
+	worktree, err := os.Getwd()
+	if err != nil {
+		return err
+	}
 	// The session token resolves uuid-first, then alias, at the entry
 	// point — every token-accepting path goes through Resolve. On resume,
 	// -a names the existing session instead.
-	if resume != "" {
-		uuid, _, err := store.Resolve(context.Background(), resume)
-		if err != nil {
-			return err
-		}
-		resume = uuid
-		if overrides.alias != "" {
-			if err := store.SetAlias(context.Background(), uuid, overrides.alias); err != nil {
-				return err
-			}
-		}
+	resume, err = resolveResume(store, resume, overrides.alias)
+	if err != nil {
+		return err
 	}
 	set, err := tools.New(worktree, cliDelivery(), hctx.SkillsDirs(worktree)...)
 	if err != nil {
@@ -109,6 +105,56 @@ func cmdRound(args []string, resume string) error {
 	return view.finish(term)
 }
 
+// optInDeath arms the parent-death signal when --die-with-caller is set
+// and leaves the survive-by-default posture alone otherwise. Death is
+// kernel-armed, before any setup: the parent's death must kill this
+// process, not merely the pipe to it.
+func optInDeath(die bool) error {
+	if !die {
+		return nil
+	}
+	return setParentDeathSignal()
+}
+
+// wireRound builds the provider and session store every CLI round runs
+// through: the provider is built from the config the caller hands over —
+// apply the CLI overrides first — and the store opens at the fixed
+// session path.
+func wireRound(cfg config.Config) (provider.Provider, *session.Store, error) {
+	p, err := provider.New(cfg.Provider, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	path, err := session.DefaultPath()
+	if err != nil {
+		return nil, nil, err
+	}
+	store, err := session.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	return p, store, nil
+}
+
+// resolveResume resolves the session token uuid-first at the entry
+// point; on resume, -a names the existing session instead. An empty
+// token is a fresh round and passes through untouched.
+func resolveResume(store *session.Store, resume, alias string) (string, error) {
+	if resume == "" {
+		return "", nil
+	}
+	uuid, _, err := store.Resolve(context.Background(), resume)
+	if err != nil {
+		return "", err
+	}
+	if alias != "" {
+		if err := store.SetAlias(context.Background(), uuid, alias); err != nil {
+			return "", err
+		}
+	}
+	return uuid, nil
+}
+
 // parseRound parses round's flags and resolves the prompt: the remaining
 // words, the -f file, or piped stdin, a validated --format, the session
 // alias, the compaction override, and the thinking-knob and sampler
@@ -125,6 +171,7 @@ func parseRound(args []string) (prompt, format string, ov roundOverrides, err er
 	fs.Var(&ov.templateKwargs, "chat-template-kwarg", "vLLM chat_template_kwargs entry k=v; repeatable")
 	fs.Var(&ov.sampler, "sampler", "openai-face sampler knob k=v; repeatable")
 	fs.BoolVar(&ov.skipToolCheck, "skip-tool-check", false, "accepted for the caller contract; the no-tool-call tolerance still applies")
+	fs.BoolVar(&ov.dieWithCaller, "die-with-caller", false, "Linux: end the round when the direct parent process dies (kernel PR_SET_PDEATHSIG)")
 	if err := fs.Parse(args); err != nil {
 		return "", "", ov, err
 	}
@@ -162,6 +209,10 @@ type roundOverrides struct {
 	// (resume shares this set) but skipping the no-tool-call tolerance is
 	// not wired; the prose-terminal round task owns the Request/loop path.
 	skipToolCheck bool
+	// dieWithCaller opts out of the survive-by-default posture: the
+	// kernel's parent-death signal ends the process when the direct
+	// parent dies (Linux only).
+	dieWithCaller bool
 }
 
 // kwargArgs accumulates repeated k=v flags (--chat-template-kwarg,

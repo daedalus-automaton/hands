@@ -36,6 +36,7 @@ package serve
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -141,6 +142,15 @@ func live(path string) bool {
 // either.
 const keepBuffers = 64
 
+// The cancellation causes: each becomes the killed round's terminal
+// reason verbatim, set through context.WithCancelCause and read back by
+// the loop via context.Cause — a server shutdown and a cancel request
+// no longer share one label.
+var (
+	errCancelRequest  = errors.New("canceled by a cancel request")
+	errServerShutdown = errors.New("server shutting down")
+)
+
 // Server is the serve transport: one provider, one store, and the round
 // registry every connection multiplexes against (§5.1). Round ids are
 // never reused: a round's buffer is the attach key (§5.3), retained up to
@@ -179,6 +189,12 @@ func (s *Server) Serve(l net.Listener) error {
 		<-s.ctx.Done()
 		s.mu.Lock()
 		s.stopping = true
+		// Label every live round's death honestly before the listener
+		// closes: each cancel routes its terminal, so riders see "server
+		// shutting down", not a bare "terminated by signal".
+		for _, r := range s.rounds {
+			r.cancelIfLive(errServerShutdown)
+		}
 		s.mu.Unlock()
 		hs.Close()
 	}()
@@ -235,7 +251,14 @@ func (s *Server) start(c *client, req protocol.Request) {
 		c.reject(req.RoundID, "serve: round_id already used: "+req.RoundID)
 		return
 	}
-	ctx, cancel := context.WithCancel(s.ctx)
+	// The round's context is derived for its cause, not its cancellation:
+	// WithoutCancel keeps the parent's lifetime values out of the way of
+	// propagation, because a parent canceled without a cause would stamp
+	// this one with Canceled in a race against the shutdown goroutine —
+	// and the trigger label must be deterministic. Server shutdown
+	// cancels live rounds explicitly (Serve), the cancel frame cancels
+	// with its own cause (cancel).
+	ctx, cancel := context.WithCancelCause(context.WithoutCancel(s.ctx))
 	r := &round{srv: s, id: req.RoundID, cancel: cancel, conns: map[*client]bool{}}
 	s.rounds[req.RoundID] = r
 	s.wg.Add(1)
@@ -271,15 +294,26 @@ func (s *Server) attach(c *client, id string, after int64) {
 
 // cancel answers a cancel frame: a cooperative kill whose answer is the
 // round's own terminal event — the vocabulary has no ack frames (§5.1).
+// Outcomes are typed, never silent: a live round is canceled with the
+// cancel-request cause; a round that already finished (its terminal is
+// buffered) and an evicted round are rejects; an unknown round keeps its
+// reject.
 func (s *Server) cancel(c *client, id string) {
 	s.mu.Lock()
 	r := s.rounds[id]
+	evicted := r == nil && slices.Contains(s.evicted, id)
 	s.mu.Unlock()
 	if r == nil {
-		c.reject(id, "serve: no such round: "+id)
+		if evicted {
+			c.reject(id, "serve: round "+id+" already finished, buffer evicted")
+		} else {
+			c.reject(id, "serve: no such round: "+id)
+		}
 		return
 	}
-	r.cancelIfLive()
+	if !r.cancelIfLive(errCancelRequest) {
+		c.reject(id, "serve: round "+id+" already finished")
+	}
 }
 
 // round is one running or finished round: the event buffer that attach
@@ -287,7 +321,7 @@ func (s *Server) cancel(c *client, id string) {
 type round struct {
 	srv    *Server
 	id     string
-	cancel context.CancelFunc
+	cancel context.CancelCauseFunc
 
 	mu         sync.Mutex
 	events     []protocol.Event // the full round, terminal included; index == Seq
@@ -335,16 +369,17 @@ func (r *round) dropConn(c *client) {
 	delete(r.conns, c)
 }
 
-// cancelIfLive cancels the round's context — the loop routes the death
-// through its terminal event (§2.8). A finished round is already in the
-// state the caller asked for, so canceling it is a silent no-op.
-func (r *round) cancelIfLive() bool {
+// cancelIfLive cancels the round's context with cause — the loop routes
+// the death through its terminal event, naming the cause (§2.8). A
+// finished round is already in the state the caller asked for, so
+// canceling it is answered as a typed reject, never a silent no-op.
+func (r *round) cancelIfLive(cause error) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.done {
 		return false
 	}
-	r.cancel()
+	r.cancel(cause)
 	return true
 }
 
