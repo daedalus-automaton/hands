@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -34,6 +35,10 @@ type childTurn struct {
 	Fail  error // returned by Stream before any channel exists
 	Block bool  // the stream emits nothing and closes only on ctx done
 }
+
+// maxConcurrent is the parallel fan-out's in-flight bound — pinned here
+// as the contract, mirrored by maxConcurrentChildren.
+const maxConcurrent = 4
 
 // childReq records one Stream invocation's observable inputs.
 type childReq struct {
@@ -468,10 +473,11 @@ func TestRunnerRefusesMisuse(t *testing.T) {
 	})
 }
 
-// TaskFunc is the composition root's adapter (§6 step 2): the child's
-// delivered payload plus the one-line usage summary; a child failure is
-// the call's error. Each case gets its own rig — one provider script per
-// child run.
+// TaskFunc is the composition root's adapter (§6 step 2): each spec's
+// result carries the child's delivered payload plus the one-line usage
+// summary, and the child's failure rides its own TaskResult so a parallel
+// call's other sections survive (Q4). Each case gets its own rig — one
+// provider script per child run.
 func TestTaskFuncReportsTextAndUsage(t *testing.T) {
 	t.Run("usage line with cache and cost", func(t *testing.T) {
 		r := newRig(t, subagents.Definition{Name: "scout"})
@@ -479,16 +485,19 @@ func TestTaskFuncReportsTextAndUsage(t *testing.T) {
 			Calls: []protocol.ToolCall{deliverCall("mapped")},
 			Usage: &provider.Usage{InputTokens: 17, OutputTokens: 8, CacheReadTokens: 2, CacheWriteTokens: 1, CostDollars: 0.25, CostSource: provider.CostReported},
 		}}
-		got, err := r.runner().TaskFunc("round-parent")(context.Background(), "scout", "do it")
+		got, err := r.runner().TaskFunc("round-parent")(context.Background(), []tools.TaskSpec{{Name: "scout", Prompt: "do it"}})
 		if err != nil {
 			t.Fatalf("task call failed: %v", err)
 		}
-		if got.Text != `{"summary":"mapped"}` {
-			t.Errorf("task text is %q, want the child's delivery", got.Text)
+		if len(got) != 1 {
+			t.Fatalf("%d results, want one per spec", len(got))
+		}
+		if got[0].Text != `{"summary":"mapped"}` {
+			t.Errorf("task text is %q, want the child's delivery", got[0].Text)
 		}
 		want := "17 in / 8 out / 2 cache read / 1 cache write tokens, $0.2500"
-		if got.Usage != want {
-			t.Errorf("usage line is %q, want %q", got.Usage, want)
+		if got[0].Usage != want {
+			t.Errorf("usage line is %q, want %q", got[0].Usage, want)
 		}
 	})
 	t.Run("tokens-only usage line", func(t *testing.T) {
@@ -497,23 +506,47 @@ func TestTaskFuncReportsTextAndUsage(t *testing.T) {
 			Calls: []protocol.ToolCall{deliverCall("again")},
 			Usage: &provider.Usage{InputTokens: 10, OutputTokens: 4, CostSource: provider.CostTokensOnly},
 		}}
-		got, err := r.runner().TaskFunc("round-parent")(context.Background(), "scout", "do it")
+		got, err := r.runner().TaskFunc("round-parent")(context.Background(), []tools.TaskSpec{{Name: "scout", Prompt: "do it"}})
 		if err != nil {
 			t.Fatalf("task call failed: %v", err)
 		}
-		if got.Usage != "10 in / 4 out tokens" {
-			t.Errorf("usage line is %q, want the tokens-only form", got.Usage)
+		if got[0].Usage != "10 in / 4 out tokens" {
+			t.Errorf("usage line is %q, want the tokens-only form", got[0].Usage)
 		}
 	})
-	t.Run("failed child is the call's error", func(t *testing.T) {
+	t.Run("failed child rides its own result with nothing spent", func(t *testing.T) {
 		r := newRig(t, subagents.Definition{Name: "scout"})
 		r.p.turns = []childTurn{{Fail: &provider.WireError{Class: protocol.ErrTerminal, Kind: "overloaded"}}}
-		res, err := r.runner().TaskFunc("round-parent")(context.Background(), "scout", "do it")
-		if err == nil {
-			t.Fatalf("task call over a failed child returned nil error (result %+v), want one", res)
+		res, err := r.runner().TaskFunc("round-parent")(context.Background(), []tools.TaskSpec{{Name: "scout", Prompt: "do it"}})
+		if err != nil {
+			t.Fatalf("the call itself failed: %v — a failed child rides its own TaskResult", err)
 		}
-		if !strings.Contains(err.Error(), "overloaded") {
-			t.Errorf("error %v lost the wire's kind", err)
+		if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "overloaded") {
+			t.Errorf("child error %v, want the wire's kind on the child's own result", res[0].Err)
+		}
+		if res[0].Usage != "" {
+			t.Errorf("usage line %q, want none — nothing was spent", res[0].Usage)
+		}
+	})
+	t.Run("failed child keeps its spent usage line", func(t *testing.T) {
+		r := newRig(t, subagents.Definition{Name: "scout"})
+		// One spent turn (a tool call with usage), then the wire dies.
+		r.p.turns = []childTurn{
+			{
+				Calls: []protocol.ToolCall{{ID: "g1", Name: "grep", Args: json.RawMessage(`{"pattern":"x"}`)}},
+				Usage: &provider.Usage{InputTokens: 6, OutputTokens: 2, CostSource: provider.CostTokensOnly},
+			},
+			{Fail: &provider.WireError{Class: protocol.ErrTerminal, Kind: "overloaded"}},
+		}
+		res, err := r.runner().TaskFunc("round-parent")(context.Background(), []tools.TaskSpec{{Name: "scout", Prompt: "do it"}})
+		if err != nil {
+			t.Fatalf("the call itself failed: %v", err)
+		}
+		if res[0].Err == nil || !strings.Contains(res[0].Err.Error(), "overloaded") {
+			t.Errorf("child error %v, want the wire's kind", res[0].Err)
+		}
+		if res[0].Usage != "6 in / 2 out tokens" {
+			t.Errorf("usage line %q, want what the child spent before dying", res[0].Usage)
 		}
 	})
 }
@@ -560,5 +593,134 @@ func TestTaskResultCapKeepsParentLean(t *testing.T) {
 	}
 	if !strings.Contains(stored, big) {
 		t.Errorf("the child round lost the full delivery (%d bytes stored)", len(stored))
+	}
+}
+
+// fanChild is the parallel fan-out's provider: it delivers each child's
+// own prompt back as the payload — so every result identifies the spec
+// that produced it, independent of scheduling order — and its Stream
+// blocks on a gate, so the test can watch how many children are in
+// flight at once.
+type fanChild struct {
+	mu     sync.Mutex
+	active int
+	peak   int
+	gate   chan struct{}
+}
+
+func (f *fanChild) Stream(_ context.Context, conv []protocol.Message, _ []provider.Tool, _ string, _ ...provider.CallOption) (<-chan provider.WireEvent, error) {
+	f.mu.Lock()
+	f.active++
+	if f.active > f.peak {
+		f.peak = f.active
+	}
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		f.active--
+		f.mu.Unlock()
+	}()
+	if f.gate != nil {
+		<-f.gate
+	}
+	var prompt string
+	for _, m := range conv {
+		if m.Kind == protocol.MessageUser {
+			prompt = m.Text
+		}
+	}
+	args, _ := json.Marshal(map[string]string{"summary": prompt})
+	ch := make(chan provider.WireEvent, 1)
+	ch <- provider.WireEvent{Kind: provider.WireToolCall, Call: protocol.ToolCall{ID: "d1", Name: "deliver", Args: args}}
+	close(ch)
+	return ch, nil
+}
+
+func (f *fanChild) Window() (int64, int64) { return 200_000, 16384 }
+
+func (f *fanChild) inFlightPeak() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.peak
+}
+
+// RunAll indexes every result to the request's order: each child delivers
+// its own prompt back, so result i naming spec i's prompt pins the
+// mapping the parent model reads sections against.
+func TestRunnerRunAllReturnsRequestOrder(t *testing.T) {
+	r := newRig(t, subagents.Definition{Name: "scout"})
+	fan := &fanChild{}
+	run := r.runner()
+	run.Provider = fan
+
+	specs := []tools.TaskSpec{
+		{Name: "scout", Prompt: "first"},
+		{Name: "scout", Prompt: "second"},
+		{Name: "scout", Prompt: "third"},
+	}
+	results := run.RunAll(context.Background(), "round-parent", specs)
+	for i, res := range results {
+		if res.Err != nil {
+			t.Fatalf("child %d failed: %v", i, res.Err)
+		}
+		if want := `{"summary":"` + specs[i].Prompt + `"}`; res.Text != want {
+			t.Errorf("result %d is %q, want %q — results must ride the request's order", i, res.Text, want)
+		}
+	}
+	ids := childSessions(t, r.path, "round-parent")
+	if len(ids) != len(specs) {
+		t.Errorf("%d child sessions, want one per spec", len(ids))
+	}
+}
+
+// The in-flight bound: eight specs fan out but at most four children run
+// at once. Every Stream blocks on the gate; the first wave fills exactly
+// the bound, and after release the peak stays at four.
+func TestRunnerRunAllBoundsConcurrency(t *testing.T) {
+	r := newRig(t, subagents.Definition{Name: "scout"})
+	gate := make(chan struct{})
+	fan := &fanChild{gate: gate}
+	run := r.runner()
+	run.Provider = fan
+
+	specs := make([]tools.TaskSpec, 8)
+	for i := range specs {
+		specs[i] = tools.TaskSpec{Name: "scout", Prompt: fmt.Sprintf("task %d", i)}
+	}
+	done := make(chan []subagents.Result, 1)
+	go func() { done <- run.RunAll(context.Background(), "round-parent", specs) }()
+
+	waitFor(t, "the first in-flight wave", func() bool { return fan.inFlightPeak() >= maxConcurrent })
+	close(gate)
+	results := <-done
+	for i, res := range results {
+		if res.Err != nil {
+			t.Fatalf("child %d failed: %v", i, res.Err)
+		}
+	}
+	if peak := fan.inFlightPeak(); peak != maxConcurrent {
+		t.Errorf("peak in-flight children is %d, want exactly the %d bound", peak, maxConcurrent)
+	}
+}
+
+// A failed child is isolated: an unknown spec name fails its own result
+// while its sibling's delivery survives untouched.
+func TestRunnerRunAllIsolatesFailedChild(t *testing.T) {
+	r := newRig(t, subagents.Definition{Name: "scout"})
+	r.p.turns = []childTurn{{Calls: []protocol.ToolCall{deliverCall("mapped")}}}
+	run := r.runner()
+
+	results := run.RunAll(context.Background(), "round-parent", []tools.TaskSpec{
+		{Name: "scout", Prompt: "go"},
+		{Name: "ghost", Prompt: "go"},
+	})
+	if results[0].Err != nil {
+		t.Fatalf("sibling child failed: %v", results[0].Err)
+	}
+	if results[0].Text != `{"summary":"mapped"}` {
+		t.Errorf("sibling result %q, want the delivery", results[0].Text)
+	}
+	if results[1].Err == nil || !strings.Contains(results[1].Err.Error(), `no such subagent "ghost"`) {
+		t.Errorf("failed child error %v, want the unknown-name failure", results[1].Err)
 	}
 }

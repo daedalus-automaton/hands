@@ -46,7 +46,7 @@ provider:
   # chat_template_kwargs: {}  # vLLM extra-body map, merged verbatim
 
 context:
-  import: []                 # CLI names whose global context embeds read-only (claude)
+  import: []                 # CLI names whose global context embeds read-only (one surveyed harness today)
 
 run:
   warn_frac: 0.70            # budget warning threshold into the loop (fires on set caps)

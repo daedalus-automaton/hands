@@ -41,6 +41,31 @@ hands config init
 - `hands sessions` lists stored sessions, newest first, with message counts.
 - `hands config init` writes the default `~/.config/hands/config.yaml`; it refuses to overwrite an existing file.
 
+## Agents (subagents)
+
+Every `hands round` and `hands resume` offers the model a `task` tool. The roster behind it is the built-in **scout** plus the operator's markdown roster; with no files at all, `task` still offers scout. Scout is read-only recon — it sees only `list`, `read`, `grep`, and `glob` — and runs on the parent round's model.
+
+The markdown roster lives at `~/.config/hands/agents/*.md`, user-level only: hands reads no project-local agent directory. One file is one agent — YAML frontmatter, then the agent's system prompt as the body:
+
+```markdown
+---
+name: reviewer
+description: Reads a diff or a file set and reports risks, bugs, and style breaks, ordered by severity.
+tools: list, read, grep, glob
+---
+You are a code reviewer. Work only from what you can read in the worktree.
+Report concrete findings with file:line references, most severe first.
+Say plainly when you find nothing.
+```
+
+The frontmatter field set is closed: `name` and `description` are required (the description is the line the parent model sees when choosing an agent), `tools` is an optional comma-separated allowlist (absent = the full standard tool set; the delivery tool always survives scoping so the child can close), and `model` optionally overrides the provider model for this agent (absent = the parent's model). Loading is strict like the config file: an unknown frontmatter key, a missing `name` or `description`, an empty body, two files claiming one name, or a file defining `scout` is a startup error naming the offending file(s).
+
+A child runs as an ordinary round in its own fresh session: it sees nothing of the parent's conversation, so the prompt must carry the whole task, and it never gets the `task` tool itself — a subagent cannot spawn further subagents. The tool result carries each child's final delivery plus a one-line usage summary, capped at 50 KB per child; the child's full text stays in its own session, reachable through `hands export` and `hands resume`.
+
+One call delegates one task — `{"name", "prompt"}` — or up to 8 in parallel — `{"tasks": [{"name", "prompt"}, ...]}`, 4 running at once. Parallel results come back as one section per task in request order, each with its usage line; a failed child renders as its own error section (with whatever usage it spent) while its siblings' results survive, so the parent can retry just the failed one. Child sessions link to the spawning round, so a child's session UUID gives the full forensic record.
+
+The markdown roster is the CLI's surface; in Go a consumer registers subagents programmatically at the composition root — the core ships no file discovery.
+
 ## Serve (WebSocket transport)
 
 `hands serve` hosts the same loop behind a WebSocket transport for process-separated consumers (§5.1, R9/R10). It listens on the hardcoded unix socket `~/.config/hands/hands.sock`, created with mode 0600 — the socket's filesystem permissions are the auth: no token, no TCP. A second serve on a socket a live process still answers refuses to start; a stale socket from a dead process is replaced. One connection carries both directions as JSON envelope frames; the event inside is the exact `protocol.Event` the CLI's `--format json` face speaks (D9), with `round_id` and `seq` riding in the event itself.
@@ -66,7 +91,7 @@ Hands → caller frames: `{"op":"event","event":{...protocol.Event...}}` — exa
 
 ## Configuration
 
-`~/.config/hands/config.yaml` — provider-only (§4): `provider.type` (`anthropic` | `openai`, required), `url` (the endpoint base; on the openai face it must carry the version root — `…/v1`, `…/v4`, or equivalent, e.g. `https://api.openai.com/v1` — and hands appends `/chat/completions`; this follows the OpenAI SDK convention and is a breaking change: bare-origin bases like `https://api.openai.com` must be re-spelled with the version root — while a value already naming the full path, e.g. an OpenAI-compatible `…/v4/chat/completions`, is still used verbatim; the anthropic face keeps its bare-origin convention, defaulting to `https://api.anthropic.com` with `/v1/messages` appended), `key`, `model`, `timeout_ms` (the per-read idle on a silent response body; unset = unlimited — a slow prefill may run as long as the engine needs, and event liveness is the round's stream-silence watchdog — while dial, the request write, and the header wait stay bounded by their own constant), `context_tokens` (the window-preflight sizing knob, default 200000), `max_output_tokens`, `thinking`, plus the openai-face thinking knobs `reasoning_effort` (`low|medium|high|""`), `enable_thinking` (`true|false`, unset omits the field), and `chat_template_kwargs` (a map merged verbatim into the request body — the vLLM spelling, e.g. `enable_thinking: false`; refused when `type` is `anthropic`). `hands round` overrides them per call: `--reasoning-effort`, `--enable-thinking`, `--chat-template-kwarg k=v` (repeatable). Plus `context.import` (CLI names whose global context embeds read-only — `claude` today) and `run` (`warn_frac`). Unknown fields anywhere are load errors. Credentials can also ride per-request for module consumers (D2); the CLI takes them from this file.
+`~/.config/hands/config.yaml` — provider-only (§4): `provider.type` (`anthropic` | `openai`, required), `url` (the endpoint base; on the openai face it must carry the version root — `…/v1`, `…/v4`, or equivalent, e.g. `https://api.openai.com/v1` — and hands appends `/chat/completions`; this follows the OpenAI SDK convention and is a breaking change: bare-origin bases like `https://api.openai.com` must be re-spelled with the version root — while a value already naming the full path, e.g. an OpenAI-compatible `…/v4/chat/completions`, is still used verbatim; the anthropic face keeps its bare-origin convention, defaulting to `https://api.anthropic.com` with `/v1/messages` appended), `key`, `model`, `timeout_ms` (the per-read idle on a silent response body; unset = unlimited — a slow prefill may run as long as the engine needs, and event liveness is the round's stream-silence watchdog — while dial, the request write, and the header wait stay bounded by their own constant), `context_tokens` (the window-preflight sizing knob, default 200000), `max_output_tokens`, `thinking`, plus the openai-face thinking knobs `reasoning_effort` (`low|medium|high|""`), `enable_thinking` (`true|false`, unset omits the field), and `chat_template_kwargs` (a map merged verbatim into the request body — the vLLM spelling, e.g. `enable_thinking: false`; refused when `type` is `anthropic`). `hands round` overrides them per call: `--reasoning-effort`, `--enable-thinking`, `--chat-template-kwarg k=v` (repeatable). Plus `context.import` (CLI names whose global context embeds read-only — one surveyed harness today; the accepted names are listed by the load error when you pass an unknown one) and `run` (`warn_frac`). Unknown fields anywhere are load errors. Credentials can also ride per-request for module consumers (D2); the CLI takes them from this file.
 
 The openai-face sampler knobs ride only `hands round`'s `--sampler k=v` flag — repeatable, and a key repeated across flags is last-wins like `--chat-template-kwarg` — never the config file, which rejects sampler keys as unknown fields. The key set is closed: an unknown key, or a value that does not decode as the key's number type, is a launch error naming the key. A sampler flag set while `provider.type` is `anthropic` refuses to start. Unset knobs send nothing, and the serving provider applies its own baked defaults; a knob set to an explicit zero is still sent (`--sampler temperature=0`). Keys are the serving stack's own field names, verbatim:
 

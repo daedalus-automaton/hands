@@ -397,10 +397,15 @@ func loadConfig() (config.Config, error) {
 }
 
 // subagentExtras is the CLI's composition-root wiring (spec 002, §6 step
-// 6): the roster registers here in Go — none ships built-in (Q1) — so the
-// extras carry the task tool only when a definition earns its place.
+// 6): the roster is the compiled-in scout plus the user-level markdown
+// roster, so the task tool always rides the extras with at least the
+// built-in present.
 func subagentExtras(p provider.Provider, store *session.Store, knobs loop.Knobs, worktree, roundID string) ([]tools.Tool, error) {
-	reg, err := subagents.NewRegistry()
+	loaded, err := loadAgents()
+	if err != nil {
+		return nil, err
+	}
+	reg, err := subagents.NewRegistry(append(builtInAgents(), loaded...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -413,9 +418,5 @@ func subagentExtras(p provider.Provider, store *session.Store, knobs loop.Knobs,
 		Delivery:  cliDelivery(),
 		ReadRoots: hctx.SkillsDirs(worktree),
 	}
-	var extra []tools.Tool
-	if reg.Len() > 0 {
-		extra = append(extra, tools.NewTask(runner.TaskFunc(roundID), reg.Roster()))
-	}
-	return extra, nil
+	return []tools.Tool{tools.NewTask(runner.TaskFunc(roundID), reg.Roster())}, nil
 }

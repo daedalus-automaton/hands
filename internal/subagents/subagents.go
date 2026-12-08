@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/daedalus-automaton/hands/internal/loop"
 	"github.com/daedalus-automaton/hands/internal/provider"
@@ -113,6 +114,12 @@ type Result struct {
 	Err   error
 }
 
+// maxConcurrentChildren is the parallel fan-out's in-flight bound: one
+// task call may delegate to up to eight children (the task tool's own
+// argument bound), at most four of which run at once. A pinned constant,
+// not config.
+const maxConcurrentChildren = 4
+
 // Run spawns the child round for name in its own goroutine and blocks on
 // its result channel; parentRound is the spawning round's id, recorded on
 // the child's session row. The parent's ctx — the tool call's exec context
@@ -135,6 +142,30 @@ func (r *Runner) Run(ctx context.Context, parentRound, name, prompt string) Resu
 	case <-ctx.Done():
 		return Result{Err: fmt.Errorf("subagent %s: %w", name, ctx.Err())}
 	}
+}
+
+// RunAll fans a parallel task call out over Run: at most
+// maxConcurrentChildren children in flight (a semaphore over the same
+// goroutine-and-channel shape Run uses), every result indexed to the
+// request's order — sections the parent model can map back to its own
+// call intent. Cancellation rides ctx as in Run: a child still in flight
+// when ctx dies reports the cancellation as its own Result.Err, so a
+// parallel call's finished siblings survive intact (Q4).
+func (r *Runner) RunAll(ctx context.Context, parentRound string, specs []tools.TaskSpec) []Result {
+	results := make([]Result, len(specs))
+	sem := make(chan struct{}, maxConcurrentChildren)
+	var wg sync.WaitGroup
+	for i, spec := range specs {
+		wg.Add(1)
+		go func(i int, spec tools.TaskSpec) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i] = r.Run(ctx, parentRound, spec.Name, spec.Prompt)
+		}(i, spec)
+	}
+	wg.Wait()
+	return results
 }
 
 // runChild constructs the child loop from the definition and drives it to
@@ -199,14 +230,22 @@ func childText(term protocol.Event) string {
 
 // TaskFunc adapts the runner to the task tool (§6 step 2): parentRound is
 // the spawning round's id for the child-session link (Q3). The composition
-// root builds one per round and hands it to tools.NewTask.
+// root builds one per round and hands it to tools.NewTask. Each spec's
+// result carries the child's delivered payload, the one-line usage summary,
+// and its failure when it died — a failed child rides its own TaskResult
+// so a parallel call's other sections survive (Q4).
 func (r *Runner) TaskFunc(parentRound string) tools.TaskFunc {
-	return func(ctx context.Context, name, prompt string) (tools.TaskResult, error) {
-		res := r.Run(ctx, parentRound, name, prompt)
-		if res.Err != nil {
-			return tools.TaskResult{}, res.Err
+	return func(ctx context.Context, specs []tools.TaskSpec) ([]tools.TaskResult, error) {
+		results := r.RunAll(ctx, parentRound, specs)
+		out := make([]tools.TaskResult, len(results))
+		for i, res := range results {
+			usage := renderUsage(res.Usage)
+			if res.Err != nil && res.Usage == (protocol.UsagePayload{}) {
+				usage = "" // nothing spent: no usage line to carry
+			}
+			out[i] = tools.TaskResult{Text: res.Text, Usage: usage, Err: res.Err}
 		}
-		return tools.TaskResult{Text: res.Text, Usage: renderUsage(res.Usage)}, nil
+		return out, nil
 	}
 }
 
