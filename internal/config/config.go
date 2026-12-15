@@ -49,8 +49,9 @@ type Provider struct {
 	URL                string         `yaml:"url"`
 	Key                string         `yaml:"key"`
 	Model              string         `yaml:"model"`
-	TimeoutMS          int64          `yaml:"timeout_ms"`     // per-read body idle; unset = unlimited
-	ContextTokens      int64          `yaml:"context_tokens"` // sizing knob for window preflight
+	TimeoutMS          int64          `yaml:"timeout_ms"`        // per-read body idle; unset = unlimited
+	HeaderTimeoutMS    *int64         `yaml:"header_timeout_ms"` // header-phase clock (connect, request write, header wait); unset = 30s default; explicit <= 0 = unlimited
+	ContextTokens      int64          `yaml:"context_tokens"`    // sizing knob for window preflight
 	MaxOutputTokens    int64          `yaml:"max_output_tokens"`
 	Thinking           string         `yaml:"thinking"`             // on | off | "" (provider default); mapped per wire
 	ReasoningEffort    string         `yaml:"reasoning_effort"`     // openai face: the effort dial; "" = the thinking derivation

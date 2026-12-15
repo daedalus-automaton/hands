@@ -116,14 +116,17 @@ const (
 	backoffBase = 500 * time.Millisecond
 	waitCeiling = 30 * time.Second
 
-	// headerTimeout bounds one attempt's connect, request write, and
+	// defaultHeaderTimeout is the header-phase clock when config leaves
+	// header_timeout_ms unset: one attempt's connect, request write, and
 	// header wait — the phases where "dead" is the only explanation and
 	// no token is being waited on. The body read is the token wait: it
 	// goes unlimited when timeout_ms is unset (R11 — all defaults
 	// unlimited; a slow self-host prefill runs minutes before its first
-	// byte), so this constant, not the body idle, bounds the attempt
-	// timer in do and every non-streaming drain.
-	headerTimeout = 30 * time.Second
+	// byte), so this clock, not the body idle, bounds the attempt timer
+	// in do and every non-streaming drain. A set positive
+	// header_timeout_ms rides verbatim; an explicit <= 0 drops even this
+	// bound — the unlimited posture reaches the header wait.
+	defaultHeaderTimeout = 30 * time.Second
 )
 
 // wire is the plumbing both faces share: resolved knobs, one HTTP client
@@ -133,6 +136,7 @@ type wire struct {
 	cfg    config.Provider
 	client *http.Client
 	idle   time.Duration // per-read silence ceiling on the SSE body; <= 0 = unlimited (timeout_ms unset)
+	header time.Duration // header-phase clock (connect, request write, header wait); <= 0 = unlimited (header_timeout_ms explicit 0)
 	prices Prices
 }
 
@@ -148,10 +152,12 @@ func New(cfg config.Provider, prices Prices) (Provider, error) {
 	if cfg.Type == "anthropic" && (cfg.ReasoningEffort != "" || cfg.EnableThinking != nil || len(cfg.ChatTemplateKwargs) > 0 || cfg.Sampler != (config.Sampler{})) {
 		return nil, fmt.Errorf("provider: reasoning_effort, enable_thinking, chat_template_kwargs, and the sampler knobs are openai-face knobs — unset them or switch type to openai")
 	}
+	header := headerClock(cfg.HeaderTimeoutMS)
 	w := wire{
 		cfg:    cfg,
-		client: newClient(headerTimeout),
+		client: newClient(header),
 		idle:   time.Duration(cfg.TimeoutMS) * time.Millisecond,
+		header: header,
 		prices: prices,
 	}
 	switch cfg.Type {
@@ -164,6 +170,21 @@ func New(cfg config.Provider, prices Prices) (Provider, error) {
 	default:
 		return nil, fmt.Errorf("provider: unknown type %q (want anthropic or openai)", cfg.Type)
 	}
+}
+
+// headerClock resolves the header-phase clock from header_timeout_ms,
+// the same three-way posture as the body idle: unset rides the default,
+// a positive value verbatim, and an explicit <= 0 lands as 0 — the value
+// net/http and the drains read as unlimited.
+func headerClock(ms *int64) time.Duration {
+	if ms == nil {
+		return defaultHeaderTimeout
+	}
+	d := time.Duration(*ms) * time.Millisecond
+	if d < 0 {
+		return 0
+	}
+	return d
 }
 
 // newClient builds the shared HTTP client. Fine-grained transport
@@ -251,7 +272,8 @@ func (w *wire) Window() (int64, int64) {
 // retriable failures — transport and classified statuses — retry,
 // honoring Retry-After up to waitCeiling; everything else returns typed
 // at once. newReq builds a fresh request per attempt, since an attempt
-// consumes its body reader. parseErr classifies a non-2xx body.
+// consumes its body reader; sendAttempt rides one attempt out under its
+// own clock. parseErr classifies a non-2xx body.
 func (w *wire) do(ctx context.Context, newReq func() (*http.Request, error), parseErr func(status int, body []byte) *WireError) (*http.Response, error) {
 	var last *WireError
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
@@ -265,24 +287,8 @@ func (w *wire) do(ctx context.Context, newReq func() (*http.Request, error), par
 		if err != nil {
 			return nil, wireErr(protocol.ErrTerminal, 0, "request", err.Error())
 		}
-		// The attempt rides its own child of the wire context, and the
-		// attempt itself is bounded at the wire's request clock: dial,
-		// the request-body write, and the wait for response headers all
-		// sit inside client.Do, and ResponseHeaderTimeout starts only
-		// once the body is fully written — an endpoint (or an
-		// environment proxy) that accepts the connection and never reads
-		// a large request would stall the write forever, the one phase
-		// the old client.Timeout owned that no timer below reaches.
-		// Tripping the shared wire context instead would poison the
-		// remaining attempts and read to waitRetry as a caller kill, so
-		// every trip here — this bound and the non-streaming drain's
-		// deadline alike — cancels this attempt only.
-		actx, acancel := context.WithCancel(ctx)
-		t := time.AfterFunc(headerTimeout, acancel)
-		resp, err := w.client.Do(req.WithContext(actx))
-		t.Stop()
+		resp, acancel, err := w.sendAttempt(ctx, req)
 		if err != nil {
-			acancel()
 			last = &WireError{Class: protocol.ErrRetriable, Msg: err.Error(), Err: err}
 			continue
 		}
@@ -294,12 +300,41 @@ func (w *wire) do(ctx context.Context, newReq func() (*http.Request, error), par
 			resp.Body = attemptBody{ReadCloser: resp.Body, release: acancel}
 			return resp, nil
 		}
-		last = classifyResponse(resp, acancel, headerTimeout, parseErr)
+		last = classifyResponse(resp, acancel, w.header, parseErr)
 		if last.Class != protocol.ErrRetriable {
 			return nil, last
 		}
 	}
 	return nil, last
+}
+
+// sendAttempt issues one request under its own attempt context, bounded
+// at the wire's header-phase clock: dial, the request-body write, and
+// the wait for response headers all sit inside client.Do, and
+// ResponseHeaderTimeout starts only once the body is fully written — an
+// endpoint (or an environment proxy) that accepts the connection and
+// never reads a large request would stall the write forever, the one
+// phase the old client.Timeout owned that no timer below reaches.
+// Tripping the shared wire context instead would poison the remaining
+// attempts and read to waitRetry as a caller kill, so every trip here —
+// this bound and the non-streaming drain's deadline alike — cancels this
+// attempt only. A <= 0 clock (header_timeout_ms explicit 0) arms no
+// bound: the header wait was configured unlimited. The returned cancel
+// belongs to the caller — it releases the attempt context with the
+// response body (attemptBody) or the error drain; a transport error
+// releases here.
+func (w *wire) sendAttempt(ctx context.Context, req *http.Request) (*http.Response, context.CancelFunc, error) {
+	actx, acancel := context.WithCancel(ctx)
+	if w.header > 0 {
+		t := time.AfterFunc(w.header, acancel)
+		defer t.Stop()
+	}
+	resp, err := w.client.Do(req.WithContext(actx))
+	if err != nil {
+		acancel()
+		return nil, nil, err
+	}
+	return resp, acancel, nil
 }
 
 // classifyResponse drains and closes a non-2xx response into a typed
@@ -319,10 +354,14 @@ func classifyResponse(resp *http.Response, cancel context.CancelFunc, within tim
 // owns its clock. At the deadline, cancel trips and the read fails,
 // keeping whatever arrived — an uninformative error body, never a hung
 // round (the phase client.Timeout owned; the fine-grained transport must
-// not lose it).
+// not lose it). A clock of <= 0 arms no deadline: the header phase was
+// configured unlimited, and the caller's supervision owns a stuck body,
+// as with the unlimited body idle (R11).
 func drainBody(resp *http.Response, cancel context.CancelFunc, within time.Duration) []byte {
-	t := time.AfterFunc(within, cancel)
-	defer t.Stop()
+	if within > 0 {
+		t := time.AfterFunc(within, cancel)
+		defer t.Stop()
+	}
 	b := readErrorBody(resp.Body)
 	resp.Body.Close()
 	return b

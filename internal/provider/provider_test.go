@@ -68,10 +68,17 @@ func TestNewEndpointDefaults(t *testing.T) {
 	}
 }
 
+// headerMs is a pointer helper for header_timeout_ms literals: the knob
+// is unset-aware (nil = default, explicit 0 = unlimited), so tests need
+// set pointers.
+func headerMs(v int64) *int64 { return &v }
+
 // The wire's clocks resolve per R11: timeout_ms is the body idle verbatim
 // — unset (or negative) means unlimited, the token wait the loop's
-// stream-silence watchdog owns — while the header phases keep their own
-// constant, and no whole-request client timeout survives (R3).
+// stream-silence watchdog owns — and header_timeout_ms is the header-phase
+// clock: unset rides the 30s default, a positive value verbatim, and an
+// explicit <= 0 drops the bound (the unlimited posture reaches the header
+// wait). No whole-request client timeout survives (R3).
 func TestNewResolvesClocks(t *testing.T) {
 	p, err := New(config.Provider{Type: "anthropic", Model: "m"}, nil)
 	if err != nil {
@@ -81,6 +88,9 @@ func TestNewResolvesClocks(t *testing.T) {
 	if w.idle != 0 {
 		t.Errorf("body idle %s with timeout_ms unset, want unlimited (<= 0)", w.idle)
 	}
+	if w.header != defaultHeaderTimeout {
+		t.Errorf("header clock %s with header_timeout_ms unset, want the %s default", w.header, defaultHeaderTimeout)
+	}
 	if w.client.Timeout != 0 {
 		t.Errorf("client timeout %s, want none — a whole-request ceiling kills long streams (R3)", w.client.Timeout)
 	}
@@ -88,8 +98,39 @@ func TestNewResolvesClocks(t *testing.T) {
 	if !ok {
 		t.Fatalf("transport is %T, want *http.Transport", w.client.Transport)
 	}
-	if tr.ResponseHeaderTimeout != headerTimeout {
-		t.Errorf("header timeout %s, want the %s constant", tr.ResponseHeaderTimeout, headerTimeout)
+	if tr.ResponseHeaderTimeout != defaultHeaderTimeout {
+		t.Errorf("header timeout %s, want the resolved %s default", tr.ResponseHeaderTimeout, defaultHeaderTimeout)
+	}
+
+	// The resolved header clock feeds all three arms: the transport field
+	// above, the attempt clock in do (AfterFunc armed only when > 0), and
+	// the non-streaming drains — each reads wire.header.
+	for _, tt := range []struct {
+		name string
+		ms   int64
+		want time.Duration
+	}{
+		{"positive rides verbatim", 60000, 60 * time.Second},
+		{"explicit zero is unlimited", 0, 0},
+		{"negative clamps to unlimited", -7, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p, err := New(config.Provider{Type: "anthropic", Model: "m", HeaderTimeoutMS: headerMs(tt.ms)}, nil)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			w := p.(*anthropicWire)
+			if w.header != tt.want {
+				t.Errorf("header clock %s from header_timeout_ms %d, want %s", w.header, tt.ms, tt.want)
+			}
+			tr, ok := w.client.Transport.(*http.Transport)
+			if !ok {
+				t.Fatalf("transport is %T, want *http.Transport", w.client.Transport)
+			}
+			if tr.ResponseHeaderTimeout != tt.want {
+				t.Errorf("ResponseHeaderTimeout %s from header_timeout_ms %d, want %s (0 = none)", tr.ResponseHeaderTimeout, tt.ms, tt.want)
+			}
+		})
 	}
 
 	p, err = New(config.Provider{Type: "openai", Model: "m", TimeoutMS: 250}, nil)

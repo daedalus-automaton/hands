@@ -98,6 +98,37 @@ run:
 	}
 }
 
+// header_timeout_ms round-trips pointer-carried: unset stays nil (the
+// 30s default posture), a positive value rides verbatim, and an explicit
+// 0 is a set value — the provider reads it as the unlimited posture, and
+// the pointer exists precisely so 0 stays distinguishable from unset.
+func TestLoadHeaderTimeoutMS(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    *int64
+	}{
+		{"unset stays nil", "provider:\n  type: anthropic\n", nil},
+		{"positive rides verbatim", "provider:\n  type: anthropic\n  header_timeout_ms: 60000\n", ptrInt64(60000)},
+		{"explicit zero is a set value", "provider:\n  type: anthropic\n  header_timeout_ms: 0\n", ptrInt64(0)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, err := config.Load(writeConfig(t, tt.content))
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			got := c.Provider.HeaderTimeoutMS
+			if (got == nil) != (tt.want == nil) || (got != nil && *got != *tt.want) {
+				t.Errorf("header_timeout_ms = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// ptrInt64 is a pointer helper for expected *int64 values.
+func ptrInt64(v int64) *int64 { return &v }
+
 // The openai-face thinking knobs load regardless of provider.type: the
 // per-wire-knob rule for them is upheld at provider.New (§4), not at load —
 // so config carries them verbatim, values and all, even on the anthropic
@@ -197,6 +228,7 @@ func TestLoadRejectsUnknownFields(t *testing.T) {
 	}{
 		{"unknown top-level field", "provider:\n  type: anthropic\nroles:\n  dev: x\n"},
 		{"unknown provider knob", "provider:\n  type: anthropic\n  known_goats: 1\n"},
+		{"misspelled header knob", "provider:\n  type: anthropic\n  header_timeut_ms: 1000\n"},
 		{"sampler block", "provider:\n  type: openai\n  sampler:\n    temperature: 0.7\n"},
 		{"unknown run knob", "provider:\n  type: anthropic\nrun:\n  parallel: 4\n"},
 		{"unknown context knob", "provider:\n  type: anthropic\ncontext:\n  depth: 3\n"},

@@ -63,7 +63,7 @@ func (a *anthropicWire) Stream(ctx context.Context, conv []protocol.Message, too
 		// tripping the wire context on its deadline is safe here — the
 		// path never retries, and the body's close already released its
 		// own attempt context.
-		b := drainBody(resp, cancel, headerTimeout)
+		b := drainBody(resp, cancel, a.header)
 		cancel()
 		return nil, a.parseError(resp.StatusCode, b)
 	}

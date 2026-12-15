@@ -63,7 +63,7 @@ func (o *openaiWire) Stream(ctx context.Context, conv []protocol.Message, tools 
 		// tripping the wire context on its deadline is safe here — the
 		// path never retries, and the body's close already released its
 		// own attempt context.
-		b := drainBody(resp, cancel, headerTimeout)
+		b := drainBody(resp, cancel, o.header)
 		cancel()
 		return nil, o.parseError(resp.StatusCode, b)
 	}
