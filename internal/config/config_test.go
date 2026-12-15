@@ -99,7 +99,7 @@ run:
 }
 
 // header_timeout_ms round-trips pointer-carried: unset stays nil (the
-// 30s default posture), a positive value rides verbatim, and an explicit
+// 300s default posture), a positive value rides verbatim, and an explicit
 // 0 is a set value — the provider reads it as the unlimited posture, and
 // the pointer exists precisely so 0 stays distinguishable from unset.
 func TestLoadHeaderTimeoutMS(t *testing.T) {

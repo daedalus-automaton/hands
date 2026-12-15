@@ -126,7 +126,7 @@ const (
 	// in do and every non-streaming drain. A set positive
 	// header_timeout_ms rides verbatim; an explicit <= 0 drops even this
 	// bound — the unlimited posture reaches the header wait.
-	defaultHeaderTimeout = 30 * time.Second
+	defaultHeaderTimeout = 300 * time.Second
 )
 
 // wire is the plumbing both faces share: resolved knobs, one HTTP client

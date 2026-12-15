@@ -37,7 +37,7 @@ provider:
   key: ""                    # the wire credential
   model: ""                  # the model name the wire expects
   timeout_ms: 480000         # per-read body idle; unset = unlimited (slow prefills)
-  # header_timeout_ms:       # header-phase clock (connect, write, header wait); unset = 30s; explicit 0 = unlimited
+  # header_timeout_ms:       # header-phase clock (connect, write, header wait); unset = 300s; explicit 0 = unlimited
   context_tokens: 200000     # sizing knob for window preflight
   max_output_tokens: 16384
   thinking: ""               # on | off | "" (provider default); mapped per wire
