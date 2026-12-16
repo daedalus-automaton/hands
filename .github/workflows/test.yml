@@ -52,9 +52,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          # Another badge push (release.yml, or a rival test run) may have
-          # moved the branch since this job checked out: fast-forward on a
-          # clean tree first, then regenerate the SVG — generating first
+          # Another badge push (the release job's, or a rival test run)
+          # may have moved the branch since this job checked out:
+          # fast-forward on a clean tree first, then regenerate the SVG — generating first
           # would make this pull abort on the locally modified
           # coverage.svg.
           git pull --ff-only origin "${GITHUB_REF_NAME}"
@@ -70,4 +70,89 @@ jobs:
             exit 0
           fi
           git commit -m "coverage badge: ${COVERAGE}% [skip ci]"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+
+  # D15: release is the pipeline's final stage, not a separate workflow —
+  # needs: test makes green-before-tag structural. Only a finger-prefixed
+  # merged branch releases (D14); tags are v-prefixed so the Go module
+  # proxy serves them and `go install @latest` resolves.
+  release:
+    needs: test
+    if: github.ref == 'refs/heads/thumb'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+
+      # A push event carries no head-branch metadata: resolve the merged
+      # PR's head ref from the commit (first association wins — merge and
+      # squash both land exactly one merge commit here). A direct,
+      # non-PR push yields an empty list — notice + no release.
+      - name: Resolve the merged branch's finger prefix
+        id: finger
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          BRANCH=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '.[0].head.ref')
+          case "$BRANCH" in
+            pinky-finger/*) line="0.0"; start="v0.0.1" ;;
+            ring-finger/*)  line="0.1"; start="v0.1.0" ;;
+            index-finger/*) line="1.0"; start="v1.0.0" ;;
+            *) echo "::notice::$BRANCH carries no finger prefix — no release"; exit 0 ;;
+          esac
+          # Count within the finger's own line only: the highest tag of
+          # another line must not steer this line's arithmetic, and a
+          # line's first release is its start version.
+          latest=$(git tag -l "v$line.*" --sort=-v:refname | head -1)
+          case "$line" in
+            0.0) pat='^v0\.0\.([0-9]+)$' ;;
+            0.1) pat='^v0\.1\.([0-9]+)$' ;;
+            1.0) pat='^v1\.0\.([0-9]+)$' ;;
+          esac
+          tag="$start"
+          if [[ $latest =~ $pat ]]; then
+            tag="v$line.$(( BASH_REMATCH[1] + 1 ))"
+          fi
+          echo "finger $BRANCH: ${latest:-none} -> $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Tag and release
+        if: steps.finger.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.finger.outputs.tag }}
+          SHA: ${{ github.sha }}
+        run: gh release create "$TAG" --target "$SHA" --generate-notes --title "hands $TAG"
+
+      # The README release badge is self-contained: this repo's own SVG,
+      # refreshed on the default branch after a release. The test job has
+      # finished by now, so this ff-pull also picks up its coverage-badge
+      # commit — sequential jobs, no intra-run badge race.
+      - name: Release badge
+        if: steps.finger.outputs.tag != ''
+        env:
+          TAG: ${{ steps.finger.outputs.tag }}
+        run: |
+          git pull --ff-only origin "${GITHUB_REF_NAME}"
+          w=$((116 + ${#TAG} * 6))
+          printf '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="20" role="img" aria-label="release: %s"><rect width="%d" height="20" fill="#6f42c1"/><text x="%d" y="14" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" fill="#fff" text-anchor="middle">release: %s</text></svg>\n' \
+            "$w" "$TAG" "$w" "$((w / 2))" "$TAG" > release.svg
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add release.svg
+          # checkout leaves HEAD detached; push by explicit refspec.
+          # Commit only when the badge actually changed; a genuine commit
+          # failure must fail the step, not hide behind "unchanged".
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "badge unchanged"
+            exit 0
+          fi
+          git commit -m "release badge: $TAG [skip ci]"
           git push origin "HEAD:${GITHUB_REF_NAME}"

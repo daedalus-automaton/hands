@@ -329,7 +329,7 @@ Every branch uses the `<prefix>/<desc>` format: a short kebab-case prefix, a sla
 
 ### D15 — Semver is a GitHub workflow
 
-Versioning is automated, never hand-tagged: a GitHub Actions workflow assigns every release. The merged branch's finger prefix decides the bump — `pinky-finger` patches 0.0.x, `ring-finger` bumps 0.1.x, `index-finger` moves 1.0.x — and the workflow stamps the tag and release notes from the merged work. No version files in the repo, no manual `git tag`; the branch name is the semver intent and the workflow is its only executor.
+Versioning is automated, never hand-tagged: a GitHub Actions workflow assigns every release. The merged branch's finger prefix decides the bump — `pinky-finger` patches 0.0.x, `ring-finger` bumps 0.1.x, `index-finger` moves 1.0.x — and the workflow stamps the tag and release notes from the merged work. Release is the final stage of the `thumb` pipeline itself: a `needs: test` job in the test workflow, so a tag only ever follows a green run. Tags are v-prefixed (`v0.0.1`, `v0.1.0`, `v1.0.0` per-line starts) so the Go module proxy serves them and `go install github.com/daedalus-automaton/hands@latest` resolves to the highest tag across the lines. No version files in the repo, no manual `git tag`; the branch name is the semver intent and the workflow is its only executor.
 
 ### D16 — Sampler knobs ride args only; unset means provider defaults
 
