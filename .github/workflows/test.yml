@@ -11,6 +11,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -27,7 +29,7 @@ jobs:
       # .gocyclo-baseline — see the Makefile). The workflow's own gocyclo
       # step is gone: duplicating the gate here would just allow the two
       # copies to drift.
-      - name: Test with coverage (make test: go test + gocyclo gate)
+      - name: "Test with coverage (make test: go test + gocyclo gate)"
         run: make test TESTFLAGS=-coverprofile=cover.out
 
       # One honest metric: on this toolchain the coverprofile carries no
@@ -47,8 +49,6 @@ jobs:
       # refreshed on the default branch after a green run.
       - name: Coverage badge
         if: github.ref == 'refs/heads/thumb'
-        permissions:
-          contents: write
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
