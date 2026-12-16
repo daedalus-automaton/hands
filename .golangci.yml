@@ -1,0 +1,48 @@
+# The local quality gates (R8). gocyclo's settings mirror the repo's
+# cyclomatic enforcement, which lives in `make test` (max < 9 / avg < 4,
+# baseline-scoped via .gocyclo-baseline); this lint config keeps its own
+# simpler max-10 posture for lint runs. errcheck and staticcheck are the
+# repo's local lint posture (staticcheck at its own defaults). Tests are
+# off: make test's gocyclo run excludes them (-ignore; the linter has its
+# own switch).
+#
+# Two exclusions, both naming deliberate pre-existing style, not waivers:
+# errcheck skips the fire-and-forget teardown releases (Close on response
+# bodies, probe dials, bind-failure unwinds, shutdowns, files, rows,
+# stores) and best-effort usage output; staticcheck keeps its own defaults
+# (ST1000/ST1003/ST1016/ST1023 off) and additionally drops QF1002/QF1012 —
+# the editor-quickfix class staticcheck's own CLI leaves off by default.
+version: "2"
+run:
+  tests: false
+linters:
+  enable:
+    - errcheck
+    - gocyclo
+    - staticcheck
+  settings:
+    errcheck:
+      exclude-functions:
+        - (io.ReadCloser).Close
+        - (net.Conn).Close
+        - (net.Listener).Close
+        - (*os.File).Close
+        - (*net/http.Server).Close
+        - (*database/sql.DB).Close
+        - (*database/sql.Rows).Close
+        - (*github.com/daedalus-automaton/hands/internal/session.Store).Close
+        - (*github.com/coder/websocket.Conn).CloseNow
+        - os.Remove
+        - fmt.Fprint
+        - fmt.Fprintf
+    gocyclo:
+      min-complexity: 10
+    staticcheck:
+      checks:
+        - all
+        - -ST1000
+        - -ST1003
+        - -ST1016
+        - -ST1023
+        - -QF1002
+        - -QF1012

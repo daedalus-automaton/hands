@@ -1,0 +1,73 @@
+name: test
+
+on:
+  push:
+    branches: [thumb]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Build
+        run: go build ./...
+
+      # make test is the single local+CI bar: the go test run (coverage
+      # profile injected via TESTFLAGS) plus the cyclomatic gate
+      # (max < 9, avg < 4, production files, baseline-scoped via
+      # .gocyclo-baseline — see the Makefile). The workflow's own gocyclo
+      # step is gone: duplicating the gate here would just allow the two
+      # copies to drift.
+      - name: "Test with coverage (make test: go test + gocyclo gate)"
+        run: make test TESTFLAGS=-coverprofile=cover.out
+
+      # One honest metric: on this toolchain the coverprofile carries no
+      # _test.go entries, so a functional/overall split would be the same
+      # number checked twice.
+      - name: Coverage gate (>= 80%)
+        run: |
+          coverage=$(go tool cover -func=cover.out | tail -1 | awk '{print $3}' | tr -d '%')
+          echo "coverage: ${coverage}%"
+          awk -v c="$coverage" 'BEGIN { exit !(c >= 80) }' || {
+            echo "::error::coverage below gate — ${coverage}% (need 80)"
+            exit 1
+          }
+          echo "COVERAGE=$coverage" >> "$GITHUB_ENV"
+
+      # The README coverage badge is self-contained: this repo's own SVG,
+      # refreshed on the default branch after a green run.
+      - name: Coverage badge
+        if: github.ref == 'refs/heads/thumb'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # Another badge push (release.yml, or a rival test run) may have
+          # moved the branch since this job checked out: fast-forward on a
+          # clean tree first, then regenerate the SVG — generating first
+          # would make this pull abort on the locally modified
+          # coverage.svg.
+          git pull --ff-only origin "${GITHUB_REF_NAME}"
+          color=$(awk -v c="$COVERAGE" 'BEGIN { print (c >= 80) ? "#4c1" : "#e05d44" }')
+          w=$((120 + ${#COVERAGE} * 6))
+          printf '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="20" role="img" aria-label="coverage: %s%%"><rect width="%d" height="20" fill="%s"/><text x="%d" y="14" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" fill="#fff" text-anchor="middle">coverage: %s%%</text></svg>\n' \
+            "$w" "$COVERAGE" "$w" "$color" "$((w / 2))" "$COVERAGE" > coverage.svg
+          git add coverage.svg
+          # Commit only when the badge actually changed; a genuine commit
+          # failure must fail the step, not hide behind "unchanged".
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "badge unchanged"
+            exit 0
+          fi
+          git commit -m "coverage badge: ${COVERAGE}% [skip ci]"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
