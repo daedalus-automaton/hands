@@ -8,3 +8,17 @@
 [![test](https://github.com/daedalus-automaton/hands/actions/workflows/test.yml/badge.svg)](https://github.com/daedalus-automaton/hands/actions/workflows/test.yml)
 [![coverage](coverage.svg)](https://github.com/daedalus-automaton/hands/actions/workflows/test.yml)
 [![release](release.svg)](https://github.com/daedalus-automaton/hands/releases)
+
+## Install
+
+With Go 1.21+ (the toolchain auto-switches to the version `go.mod` asks for):
+
+```sh
+go install github.com/daedalus-automaton/hands@latest
+```
+
+Pin an exact release by tag:
+
+```sh
+go install github.com/daedalus-automaton/hands@v0.1.0
+```
