@@ -7,7 +7,7 @@
 
 [![test](https://github.com/daedalus-automaton/hands/actions/workflows/test.yml/badge.svg)](https://github.com/daedalus-automaton/hands/actions/workflows/test.yml)
 [![coverage](coverage.svg)](https://github.com/daedalus-automaton/hands/actions/workflows/test.yml)
-[![release](release.svg)](https://github.com/daedalus-automaton/hands/releases)
+[![release](https://img.shields.io/github/v/release/daedalus-automaton/hands)](https://github.com/daedalus-automaton/hands/releases)
 
 ## Install
 

@@ -469,14 +469,25 @@ func TestReleaseTagsAreVPrefixedPerFingerLine(t *testing.T) {
 	if n := strings.Count(tag.Run, "gh release create"); n != 1 {
 		t.Errorf("%d `gh release create` invocations in the tag step, want exactly 1", n)
 	}
-	// The badge stays gated on the tag step actually producing a tag.
-	badge := stepWhoseRun(t, rel, "release", "release.svg")
-	wantString(t, "release badge step if", badge.If, "steps.tag.outputs.tag != ''")
+	// The release badge is fully dynamic: README points at shields.io's
+	// live GitHub-release badge, so the release job stamps no SVG and
+	// commits nothing to thumb — the tag-claim retry is the job's whole
+	// tail. A reintroduced badge step would fight the thumb ruleset for
+	// a signal the URL already serves.
+	for _, sn := range rel.Steps {
+		var s stepDoc
+		if err := sn.Decode(&s); err != nil {
+			t.Fatalf("%s: job release has an undecodable step: %v", workflowPath, err)
+		}
+		if strings.Contains(s.Run, "release.svg") || strings.Contains(s.Run, "git commit") {
+			t.Error("release job still carries a badge step — the release badge is a shields.io URL in README now, no bot commits")
+		}
+	}
 }
 
-// Every bot commit carries [skip ci] and every push lands on the
-// branch the run fired for — the loop guard: a badge commit must never
-// retrigger the pipeline that just released.
+// The bot's one commit — the coverage badge — carries [skip ci] and
+// pushes land on the branch the run fired for. The loop guard: a badge
+// commit must never retrigger the pipeline that just ran.
 func TestEveryBotCommitCarriesSkipCI(t *testing.T) {
 	data, _ := loadWorkflow(t)
 	var commits, pushes int
@@ -494,34 +505,30 @@ func TestEveryBotCommitCarriesSkipCI(t *testing.T) {
 			}
 		}
 	}
-	if commits < 2 {
-		t.Errorf("%d bot commits in the workflow, want at least the coverage and release badge commits", commits)
+	if commits < 1 {
+		t.Errorf("%d bot commits in the workflow, want the coverage badge commit", commits)
 	}
-	if pushes < 2 {
-		t.Errorf("%d pushes in the workflow, want at least the coverage and release badge pushes", pushes)
+	if pushes < 1 {
+		t.Errorf("%d pushes in the workflow, want the coverage badge push", pushes)
 	}
 }
 
-// Both badges refresh on thumb: the coverage badge rides the test job
-// (thumb-only step), the release badge rides the release job (tag-only
-// step), and neither invents a different push target.
-func TestBothBadgesPushThumb(t *testing.T) {
+// The coverage badge is the repo's one bot commit: it refreshes its
+// self-contained SVG on thumb after a green run, warning-not-failing
+// if the thumb ruleset rejects the bot push (the 80% gate is the real
+// signal). The release badge is gone entirely — README points at
+// shields.io's live release badge, so a merge commits nothing.
+func TestCoverageBadgePushesThumb(t *testing.T) {
 	_, jobs := loadWorkflow(t)
 	test, ok := jobs["test"]
 	if !ok {
 		t.Fatalf("%s defines no test job", workflowPath)
 	}
-	rel, ok := jobs["release"]
-	if !ok {
-		t.Fatalf("%s defines no release job", workflowPath)
-	}
 	cov := stepWhoseRun(t, test, "test", "coverage.svg")
-	relBadge := stepWhoseRun(t, rel, "release", "release.svg")
 	wantString(t, "coverage badge step if", cov.If, "github.ref == 'refs/heads/thumb'")
-	wantString(t, "release badge step if", relBadge.If, "steps.tag.outputs.tag != ''")
+	wantSubstrings(t, "coverage badge push", cov.Run, `git push origin "HEAD:${GITHUB_REF_NAME}" || echo "::warning::`)
 	// On the push-branches-thumb trigger GITHUB_REF_NAME is always
-	// thumb, which is what both badge pushes rely on; the pushes
-	// themselves are pinned verbatim in TestEveryBotCommitCarriesSkipCI.
+	// thumb, which is what the badge push relies on.
 }
 
 // The docs carry the contract the tags serve: D15 names the final-stage

@@ -110,7 +110,10 @@ jobs:
             exit 0
           fi
           git commit -m "coverage badge: ${COVERAGE}% [skip ci]"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
+          # A badge is cosmetic: a protection-rejected bot push must not
+          # red the pipeline — warn and stay green; the bypass heals it
+          # on the next green thumb run.
+          git push origin "HEAD:${GITHUB_REF_NAME}" || echo "::warning::coverage badge push rejected — add github-actions[bot] to the thumb ruleset bypass; heals on the next green thumb run"
 
   # D15: release is the pipeline's final stage, not a separate workflow —
   # needs: test makes green-before-tag structural. The merged PR's release
@@ -200,29 +203,3 @@ jobs:
           done
           echo "could not claim a tag name on the v$line.* line after 3 attempts — re-run this job" >&2
           exit 1
-
-      # The README release badge is self-contained: this repo's own SVG,
-      # refreshed on the default branch after a release. The test job has
-      # finished by now, so this ff-pull also picks up its coverage-badge
-      # commit — sequential jobs, no intra-run badge race.
-      - name: Release badge
-        if: steps.tag.outputs.tag != ''
-        env:
-          TAG: ${{ steps.tag.outputs.tag }}
-        run: |
-          git pull --ff-only origin "${GITHUB_REF_NAME}"
-          w=$((116 + ${#TAG} * 6))
-          printf '<svg xmlns="http://www.w3.org/2000/svg" width="%d" height="20" role="img" aria-label="release: %s"><rect width="%d" height="20" fill="#6f42c1"/><text x="%d" y="14" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11" fill="#fff" text-anchor="middle">release: %s</text></svg>\n' \
-            "$w" "$TAG" "$w" "$((w / 2))" "$TAG" > release.svg
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add release.svg
-          # checkout leaves HEAD detached; push by explicit refspec.
-          # Commit only when the badge actually changed; a genuine commit
-          # failure must fail the step, not hide behind "unchanged".
-          if [ -z "$(git status --porcelain)" ]; then
-            echo "badge unchanged"
-            exit 0
-          fi
-          git commit -m "release badge: $TAG [skip ci]"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
