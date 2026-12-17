@@ -4,12 +4,52 @@ on:
   push:
     branches: [thumb]
   pull_request:
+    # labeled/unlabeled so the release-level check re-runs when labels change
+    types: [opened, synchronize, reopened, labeled, unlabeled]
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # First, blocking check: a PR must declare a release level before it can
+  # be approved or merged — either a branch prefix (pinky/ring/index) or,
+  # failing that, exactly one release label of the same names. Add
+  # "test / release-level" as a required status check in branch protection
+  # (dragged to the top of the list): a failing or missing check then
+  # blocks approval and merge.
+  release-level:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a release level (branch prefix, else label)
+        # no-op on thumb pushes: the step is skipped and the job succeeds,
+        # so the downstream needs chain is not broken
+        if: github.event_name == 'pull_request'
+        env:
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          BRANCH: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          # The branch prefix is the default signal; the label is the fallback.
+          case "$BRANCH" in
+            pinky/*|ring/*|index/*)
+              echo "release level from branch prefix: ${BRANCH%%/*}"
+              exit 0
+              ;;
+          esac
+          matches=$(printf '%s' "$LABELS" | jq -r '.[] | select(. == "pinky" or . == "ring" or . == "index")')
+          count=$(printf '%s' "$matches" | grep -c . || true)
+          case "$count" in
+            1) echo "release label: $matches" ;;
+            0) echo "no release level on this PR — name the branch pinky/*, ring/* or index/*, or add exactly one of those labels" >&2; exit 1 ;;
+            *) echo "multiple release labels on this PR — keep exactly one of: pinky, ring, index" >&2; exit 1 ;;
+          esac
+
   test:
+    needs: release-level
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -73,9 +113,11 @@ jobs:
           git push origin "HEAD:${GITHUB_REF_NAME}"
 
   # D15: release is the pipeline's final stage, not a separate workflow —
-  # needs: test makes green-before-tag structural. Only a finger-prefixed
-  # merged branch releases (D14); tags are v-prefixed so the Go module
-  # proxy serves them and `go install @latest` resolves.
+  # needs: test makes green-before-tag structural. The merged PR's release
+  # level (declared via the pinky/ring/index branch prefix or label, gated
+  # above) picks the finger line to bump; a direct push releases as pinky.
+  # Tags are v-prefixed so the Go module proxy serves them and
+  # `go install @latest` resolves.
   release:
     needs: test
     if: github.ref == 'refs/heads/thumb'
@@ -89,56 +131,84 @@ jobs:
           fetch-depth: 0
           ref: ${{ github.sha }}
 
-      # A push event carries no head-branch metadata: resolve the merged
-      # PR's head ref from the commit (first association wins — merge and
-      # squash both land exactly one merge commit here). A direct,
-      # non-PR push yields an empty list — notice + no release.
-      - name: Resolve the merged branch's finger prefix
-        id: finger
+      # A push event carries no branch metadata: resolve the merged PR
+      # from the landed commit (first association wins — merge and squash
+      # both land exactly one association here). The branch prefix is the
+      # default signal, the label the fallback, pinky the floor for a
+      # direct, non-PR push.
+      - name: Resolve the release level
+        id: level
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          BRANCH=$(gh api "repos/$REPO/commits/$SHA/pulls" --jq '.[0].head.ref')
-          case "$BRANCH" in
-            pinky-finger/*) line="0.0"; start="v0.0.1" ;;
-            ring-finger/*)  line="0.1"; start="v0.1.0" ;;
-            index-finger/*) line="1.0"; start="v1.0.0" ;;
-            *) echo "::notice::$BRANCH carries no finger prefix — no release"; exit 0 ;;
-          esac
-          # Count within the finger's own line only: the highest tag of
-          # another line must not steer this line's arithmetic, and a
-          # line's first release is its start version.
-          latest=$(git tag -l "v$line.*" --sort=-v:refname | head -1)
-          case "$line" in
-            0.0) pat='^v0\.0\.([0-9]+)$' ;;
-            0.1) pat='^v0\.1\.([0-9]+)$' ;;
-            1.0) pat='^v1\.0\.([0-9]+)$' ;;
-          esac
-          tag="$start"
-          if [[ $latest =~ $pat ]]; then
-            tag="v$line.$(( BASH_REMATCH[1] + 1 ))"
+          set -euo pipefail
+          level=pinky
+          pulls=$(gh api "repos/$REPO/commits/$SHA/pulls") || pulls="[]"
+          if [[ $(printf '%s' "$pulls" | jq 'length') -gt 0 ]]; then
+            branch=$(printf '%s' "$pulls" | jq -r '.[0].head.ref')
+            case "$branch" in
+              pinky/*|ring/*|index/*) level=${branch%%/*} ;;
+              *)
+                label=$(printf '%s' "$pulls" | jq -r '.[0].labels[].name | select(. == "pinky" or . == "ring" or . == "index")' | head -1)
+                [[ -z "$label" ]] || level=$label
+                ;;
+            esac
           fi
-          echo "finger $BRANCH: ${latest:-none} -> $tag"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "release level: $level"
+          echo "level=$level" >> "$GITHUB_OUTPUT"
 
+      # Tag the tested commit on the level's own finger line: pinky
+      # patches 0.0.x from v0.0.1, ring bumps 0.1.x from v0.1.0, index
+      # moves 1.0.x from v1.0.0 — an x bump never crosses a finger (D14).
+      # The retry loop re-fetches and recomputes when a concurrent
+      # release of another merge claims the computed tag name first; a
+      # re-run of a run that already tagged this merge has nothing to do.
       - name: Tag and release
-        if: steps.finger.outputs.tag != ''
+        id: tag
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.finger.outputs.tag }}
+          LEVEL: ${{ steps.level.outputs.level }}
           SHA: ${{ github.sha }}
-        run: gh release create "$TAG" --target "$SHA" --generate-notes --title "hands $TAG"
+        run: |
+          set -euo pipefail
+          case "$LEVEL" in
+            pinky) line="0.0"; start="v0.0.1"; pat='^v0\.0\.([0-9]+)$' ;;
+            ring)  line="0.1"; start="v0.1.0"; pat='^v0\.1\.([0-9]+)$' ;;
+            index) line="1.0"; start="v1.0.0"; pat='^v1\.0\.([0-9]+)$' ;;
+            *) echo "::error::unknown release level '$LEVEL'" >&2; exit 1 ;;
+          esac
+
+          for attempt in 1 2 3; do
+            git fetch --tags origin
+            if existing=$(git tag --points-at HEAD); [[ -n "$existing" ]]; then
+              echo "HEAD already tagged ($existing) — nothing to release"
+              exit 0
+            fi
+            latest=$(git tag -l "v$line.*" --sort=-v:refname | head -1)
+            tag="$start"
+            if [[ -n "$latest" ]]; then
+              [[ $latest =~ $pat ]] || { echo "invalid line tag '$latest' (expected v$line.N)" >&2; exit 1; }
+              tag="v$line.$(( BASH_REMATCH[1] + 1 ))"
+            fi
+            echo "attempt $attempt: finger line v$line.* latest ${latest:-none} -> $tag"
+            if gh release create "$tag" --target "$SHA" --generate-notes --title "hands $tag" --latest; then
+              echo "tag=$tag" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "could not claim a tag name on the v$line.* line after 3 attempts — re-run this job" >&2
+          exit 1
 
       # The README release badge is self-contained: this repo's own SVG,
       # refreshed on the default branch after a release. The test job has
       # finished by now, so this ff-pull also picks up its coverage-badge
       # commit — sequential jobs, no intra-run badge race.
       - name: Release badge
-        if: steps.finger.outputs.tag != ''
+        if: steps.tag.outputs.tag != ''
         env:
-          TAG: ${{ steps.finger.outputs.tag }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           git pull --ff-only origin "${GITHUB_REF_NAME}"
           w=$((116 + ${#TAG} * 6))
