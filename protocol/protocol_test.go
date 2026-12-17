@@ -31,6 +31,7 @@ func TestEventKindValues(t *testing.T) {
 		{protocol.EventDelivered, "delivered"},
 		{protocol.EventPartial, "partial"},
 		{protocol.EventFailed, "failed"},
+		{protocol.EventStatus, "round_status"},
 	}
 	seen := map[protocol.EventKind]string{}
 	for _, tt := range tests {
@@ -42,8 +43,8 @@ func TestEventKindValues(t *testing.T) {
 		}
 		seen[tt.kind] = tt.want
 	}
-	if len(seen) != 10 {
-		t.Errorf("event vocabulary has %d distinct kinds, want 10", len(seen))
+	if len(seen) != 11 {
+		t.Errorf("event vocabulary has %d distinct kinds, want 11", len(seen))
 	}
 }
 

@@ -15,7 +15,10 @@ import (
 type EventKind string
 
 // The complete event vocabulary. Everything a caller renders or persists
-// derives from these.
+// derives from these — with one exception: EventStatus is the serve
+// transport's registry report (§5.1), a control-plane answer that never
+// rides a round's stream or the store, so callers rendering or persisting
+// rounds never see it.
 const (
 	EventStarted    EventKind = "started"
 	EventToolCall   EventKind = "tool_call"
@@ -27,6 +30,7 @@ const (
 	EventDelivered  EventKind = "delivered"
 	EventPartial    EventKind = "partial"
 	EventFailed     EventKind = "failed"
+	EventStatus     EventKind = "round_status"
 )
 
 // Event is one typed fact of a running round, the harness's only output

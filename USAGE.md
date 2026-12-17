@@ -76,17 +76,20 @@ Caller → hands frames (the envelope is versioned: `v` names the caller's versi
 {"op":"start","request":{...protocol.Request...}}
 {"op":"cancel","round_id":"r1"}
 {"op":"attach","round_id":"r1","after_seq":4}
+{"op":"status"}
 ```
 
 - `start` runs one round on the connection that sent it and streams its events from the first. `round_id` is caller-minted and cannot be reused within the serve process's lifetime — a round's buffer is the attach key (§5.3).
 - `cancel` cooperatively kills a live round; the round's own `failed` terminal is the answer (the vocabulary has no ack frames), and its reason names the trigger: `canceled by a cancel request`. Outcomes are typed, never silent: canceling a finished round answers a `failed` event saying so (`already finished`), a cancel naming an evicted round's id answers `already finished, buffer evicted` (the newest 64 evicted ids are remembered, like attach), and an unknown round answers `no such round` — each a connection-local `failed` event with `seq` `-1`.
 - `attach` re-rides a round from a cursor: it replays every buffered event with `seq > after_seq` (omitted or `-1` = from the first), then rides live. The newest 64 finished rounds keep their in-memory buffers, terminal included, so a late attach gets the whole round; older buffers are evicted to keep a live daemon's memory bounded, and attaching to an evicted round answers "buffer no longer kept" — itself remembered only for the newest 64 evicted rounds, so an id evicted from even that answers "no such round" — re-drive through the session UUID (`session` on a new `start`) instead, the same path a serve restart sends you down (§5.3).
+- `status` answers a `round_status` event carrying the registry snapshot: every registered round's `id`, whether it is still `live` (false = its terminal is buffered), and its `events` count. Evicted rounds are not listed; rounds list ids in sorted order. Like a control-plane reject it is connection-local (`seq` `-1`, never buffered into any round's history) and carries no terminal kind, so a connection riding only for a terminal keeps waiting past it — answer it on its own, or drain-and-ignore while riding.
 
 Hands → caller frames: `{"op":"event","event":{...protocol.Event...}}` — exactly one terminal event last, as everywhere.
 
 - Backpressure never blocks a round: each connection has its own bounded outbound queue, and a consumer that falls too far behind is disconnected — it reattaches with its cursor to receive the gap.
 - Control-plane mistakes — unknown round, cursor past the round's end, reused or missing `round_id`, unknown op, an unparseable frame — arrive as connection-local `failed` events with `seq` `-1`; they are never buffered into a round's history.
 - Liveness is two layers: WebSocket ping/pong per connection (a missed pong drops the connection), stream-silence per round unchanged (§2.8).
+- A round's lifetime is its own, not its audience's: a driver that dies or times out mid-round leaves the round running to its terminal with zero riders — the detach-default that lets a later connection attach and adopt it — and reaping an unwanted round is the driver's job via `cancel`; `status` is the zero-side-effect probe for the "is anything still live" question.
 - Shutdown on SIGINT/SIGTERM cancels live rounds through their terminal events — each reason reading `server shutting down` — and waits for them — a braked round runs out its own closing window — then flushes every connected rider's queue (bounded: a rider that cannot read within the grace loses its tail and reattaches for the gap) before dropping the connections and removing the socket; sessions persist in `hands.db`, so callers resume by UUID (§5.3).
 
 ## Configuration
