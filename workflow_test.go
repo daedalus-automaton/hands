@@ -469,9 +469,14 @@ func TestReleaseTagsAreVPrefixedPerFingerLine(t *testing.T) {
 	if n := strings.Count(tag.Run, "gh release create"); n != 1 {
 		t.Errorf("%d `gh release create` invocations in the tag step, want exactly 1", n)
 	}
-	// The badge stays gated on the tag step actually producing a tag.
+	// The badge stays self-healing: it reads the tag back off HEAD —
+	// not through job outputs — so a re-run of an already-tagged merge
+	// (the tag step early-exits with no outputs) still regenerates it.
 	badge := stepWhoseRun(t, rel, "release", "release.svg")
-	wantString(t, "release badge step if", badge.If, "steps.tag.outputs.tag != ''")
+	if badge.If != "" {
+		t.Errorf("release badge step if = %q, want no if — every release run must try to heal the badge", badge.If)
+	}
+	wantSubstrings(t, "release badge tag source", badge.Run, "git tag --points-at HEAD")
 }
 
 // Every bot commit carries [skip ci] and every push lands on the
@@ -518,10 +523,12 @@ func TestBothBadgesPushThumb(t *testing.T) {
 	cov := stepWhoseRun(t, test, "test", "coverage.svg")
 	relBadge := stepWhoseRun(t, rel, "release", "release.svg")
 	wantString(t, "coverage badge step if", cov.If, "github.ref == 'refs/heads/thumb'")
-	wantString(t, "release badge step if", relBadge.If, "steps.tag.outputs.tag != ''")
-	// On the push-branches-thumb trigger GITHUB_REF_NAME is always
-	// thumb, which is what both badge pushes rely on; the pushes
-	// themselves are pinned verbatim in TestEveryBotCommitCarriesSkipCI.
+	// Both badge pushes are cosmetic: a protection-rejected bot push
+	// warns (::warning::) and leaves the run green — the release and
+	// the coverage gate are the real signals. The ruleset bypass for
+	// github-actions[bot] heals the badges (re-run, or next green run).
+	wantSubstrings(t, "coverage badge push", cov.Run, `git push origin "HEAD:${GITHUB_REF_NAME}" || echo "::warning::`)
+	wantSubstrings(t, "release badge push", relBadge.Run, `git push origin "HEAD:${GITHUB_REF_NAME}" || echo "::warning::`)
 }
 
 // The docs carry the contract the tags serve: D15 names the final-stage
