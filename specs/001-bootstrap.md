@@ -320,16 +320,16 @@ hands never restarts its host process or any consumer — supervision owns that.
 
 ### D14 — Finger branching
 
-Every branch uses the `<prefix>/<desc>` format: a short kebab-case prefix, a slash, a short kebab-case description (e.g. `pinky-finger/webfetch`, `thumb/session-store`). Branches named for a hand's fingers carry the semver stage; the finger encodes the compatibility contract, and an `x` bump never crosses a finger:
+Every branch uses the `<prefix>/<desc>` format: a short kebab-case prefix, a slash, a short kebab-case description (e.g. `pinky/webfetch`, `thumb/session-store`). Branches named for a hand's fingers carry the semver stage; the finger encodes the compatibility contract, and an `x` bump never crosses a finger:
 
 - **`thumb`** — the default branch. The opposable grip: every finger branch opposes it and merges back into it.
-- **`pinky-finger/0.0.x`** — 0.0.1+: smallest finger, smallest version; the picky stage where every knob must beg to exist.
-- **`ring-finger/0.1.x`** — 0.1.0+: engaged, not married — the API shape is real, breakage still possible with ceremony.
-- **`index-finger/1.0.x`** — 1.0.0+: the pointing finger — the stable contract you point people at.
+- **`pinky/0.0.x`** — 0.0.1+: smallest finger, smallest version; the picky stage where every knob must beg to exist.
+- **`ring/0.1.x`** — 0.1.0+: engaged, not married — the API shape is real, breakage still possible with ceremony.
+- **`index/1.0.x`** — 1.0.0+: the pointing finger — the stable contract you point people at.
 
 ### D15 — Semver is a GitHub workflow
 
-Versioning is automated, never hand-tagged: a GitHub Actions workflow assigns every release. The merged branch's finger prefix decides the bump — `pinky-finger` patches 0.0.x, `ring-finger` bumps 0.1.x, `index-finger` moves 1.0.x — and the workflow stamps the tag and release notes from the merged work. Release is the final stage of the `thumb` pipeline itself: a `needs: test` job in the test workflow, so a tag only ever follows a green run. Tags are v-prefixed (`v0.0.1`, `v0.1.0`, `v1.0.0` per-line starts) so the Go module proxy serves them and `go install github.com/daedalus-automaton/hands@latest` resolves to the highest tag across the lines. No version files in the repo, no manual `git tag`; the branch name is the semver intent and the workflow is its only executor.
+Versioning is automated, never hand-tagged: a GitHub Actions workflow assigns every release. Every PR must declare its release level before it can merge — a `pinky/*`, `ring/*` or `index/*` branch prefix, or failing that exactly one `pinky`/`ring`/`index` label — enforced by the workflow's blocking `release-level` gate job (add it as a required status check in branch protection); a direct push to `thumb` releases as `pinky`. The merged level picks the line — pinky patches 0.0.x, ring bumps 0.1.x, index moves 1.0.x — and the workflow stamps the tag and release notes from the merged work. Release is the final stage of the `thumb` pipeline itself: a `needs: test` job in the test workflow, so a tag only ever follows a green run. Tags are v-prefixed (`v0.0.1`, `v0.1.0`, `v1.0.0` per-line starts) so the Go module proxy serves them and `go install github.com/daedalus-automaton/hands@latest` resolves to the highest tag across the lines. No version files in the repo, no manual `git tag`; the branch name is the semver intent and the workflow is its only executor.
 
 ### D16 — Sampler knobs ride args only; unset means provider defaults
 

@@ -10,13 +10,15 @@ import (
 )
 
 // The release pipeline is YAML and shell, but its contract is testable
-// like code (D15): the workflow parses, release is the pipeline's final
-// stage gated on a green test job and the default branch, tags are
-// v-prefixed with the per-line finger arithmetic (D14), every bot
-// commit carries [skip ci], and the docs name the install path the tags
-// exist to serve. These tests pin that contract so a workflow edit
-// cannot silently drop a stage or un-v a tag — the Go module proxy
-// only serves vX.Y.Z, so `go install @latest` dies with a bare tag.
+// like code (D15): the workflow parses, every PR passes the blocking
+// release-level gate (pinky/ring/index via branch prefix or label)
+// before the test job, release is the pipeline's final stage gated on a
+// green test job and the default branch, tags are v-prefixed with the
+// per-line finger arithmetic (D14), every bot commit carries [skip ci],
+// and the docs name the install path the tags exist to serve. These
+// tests pin that contract so a workflow edit cannot silently drop a
+// stage or un-v a tag — the Go module proxy only serves vX.Y.Z, so
+// `go install @latest` dies with a bare tag.
 //
 // Phase-2 gate set for the merge-to-thumb release task; the change
 // touches no Go code, so the assertions are structural over
@@ -260,9 +262,30 @@ func TestWorkflowParsesAndStaysLeastPrivilege(t *testing.T) {
 	if len(pushCfg.Branches) != 1 || pushCfg.Branches[0] != "thumb" {
 		t.Errorf("push branches = %v, want [thumb]", pushCfg.Branches)
 	}
-	if _, ok := triggers["pull_request"]; !ok {
+	pnPR, ok := triggers["pull_request"]
+	if !ok {
 		t.Errorf("%s: the pull_request trigger vanished — PRs no longer test", workflowPath)
 	}
+	// labeled/unlabeled ride the PR trigger so the release-level gate
+	// re-runs when a label changes; without them a label-added PR would
+	// keep its stale red gate.
+	prCfg := struct {
+		Types []string `yaml:"types"`
+	}{}
+	if ok {
+		if err := pnPR.Decode(&prCfg); err != nil {
+			t.Fatalf("%s: pull_request trigger does not decode: %v", workflowPath, err)
+		}
+	}
+	wantSubstrings(t, "pull_request types", strings.Join(prCfg.Types, " "),
+		"opened", "synchronize", "reopened", "labeled", "unlabeled")
+
+	// PR runs of the same ref supersede each other (a pushed-again PR
+	// cancels its predecessor); thumb push runs never cancel — a
+	// cancelled release would leave a green merge untagged.
+	conc := stringMap(t, rootKey(t, data, "concurrency"), "concurrency")
+	wantString(t, "concurrency group", conc["group"], "ci-${{ github.ref }}")
+	wantString(t, "concurrency cancel-in-progress", conc["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}")
 
 	perms := stringMap(t, rootKey(t, data, "permissions"), "workflow permissions")
 	wantString(t, "workflow permissions", perms["contents"], "read")
@@ -313,86 +336,142 @@ func TestReleaseJobIsFinalStage(t *testing.T) {
 	wantString(t, "release checkout ref", with["ref"], "${{ github.sha }}")
 }
 
+// The preflight gate: every PR passes through the release-level check
+// and fails it when neither the branch prefix nor exactly one label
+// declares a level (D14/D15). The test job chains behind the gate, so
+// the failing check keeps the PR unmergeable once "test / release-level"
+// is a required status check in branch protection.
+func TestReleaseLevelGateBlocksPRs(t *testing.T) {
+	_, jobs := loadWorkflow(t)
+	gate, ok := jobs["release-level"]
+	if !ok {
+		t.Fatalf("%s defines no release-level gate job", workflowPath)
+	}
+	test, ok := jobs["test"]
+	if !ok {
+		t.Fatalf("%s defines no test job", workflowPath)
+	}
+	needs := needsJobs(t, test.Needs, "test")
+	if len(needs) == 0 || needs[0] != "release-level" {
+		t.Errorf("test needs = %v, want [release-level] — the gate must precede any test", needs)
+	}
+
+	if len(gate.Steps) != 1 {
+		t.Fatalf("release-level has %d steps, want exactly 1", len(gate.Steps))
+	}
+	step := stepWhoseRun(t, gate, "release-level", "BRANCH")
+	// The step skips on thumb pushes (no PR context) so the gate job
+	// succeeds no-op and the needs chain to test is not broken; on PRs
+	// it is the blocking check itself.
+	wantString(t, "gate step if", step.If, "github.event_name == 'pull_request'")
+	env := stringMap(t, step.Env, "gate step env")
+	wantString(t, "gate LABELS source", env["LABELS"], "${{ toJSON(github.event.pull_request.labels.*.name) }}")
+	wantString(t, "gate BRANCH source", env["BRANCH"], "${{ github.event.pull_request.head.ref }}")
+	// The branch prefix is the default signal, the same-named labels the
+	// fallback: exactly one of pinky, ring, index.
+	wantSubstrings(t, "gate level vocabulary", step.Run,
+		`pinky/*|ring/*|index/*)`,
+		`select(. == "pinky" or . == "ring" or . == "index")`,
+	)
+	// Zero declared levels and multiple both fail the check — exit 1 is
+	// what turns the gate red and blocks the merge.
+	if !regexp.MustCompile(`(?s)0\) echo "no release level.*exit 1`).MatchString(step.Run) {
+		t.Error("gate: the zero-level case does not fail the check (exit 1)")
+	}
+	if !regexp.MustCompile(`(?s)\*\) echo "multiple release labels.*exit 1`).MatchString(step.Run) {
+		t.Error("gate: the multiple-level case does not fail the check (exit 1)")
+	}
+}
+
 // The release job resolves the merged branch the push event no longer
 // names: one API call against the landed commit, first association
-// wins, the three finger prefixes map to their lines, and anything
-// else exits 0 with a notice — a non-finger merge releases nothing.
-func TestReleaseResolvesMergedFingerBranch(t *testing.T) {
+// wins, the pinky/ring/index branch prefix is the default signal, the
+// same-named label the fallback, and a direct non-PR push releases as
+// pinky — the floor bump.
+func TestReleaseResolvesTheReleaseLevel(t *testing.T) {
 	_, jobs := loadWorkflow(t)
 	rel, ok := jobs["release"]
 	if !ok {
 		t.Fatalf("%s defines no release job", workflowPath)
 	}
-	finger := stepWhoseRun(t, rel, "release", "commits/$SHA/pulls")
+	level := stepWhoseRun(t, rel, "release", "commits/$SHA/pulls")
 
-	env := stringMap(t, finger.Env, "finger step env")
-	wantString(t, "finger step GH_TOKEN", env["GH_TOKEN"], "${{ github.token }}")
-	wantString(t, "finger step REPO", env["REPO"], "${{ github.repository }}")
-	wantString(t, "finger step SHA", env["SHA"], "${{ github.sha }}")
+	env := stringMap(t, level.Env, "level step env")
+	wantString(t, "level step GH_TOKEN", env["GH_TOKEN"], "${{ github.token }}")
+	wantString(t, "level step REPO", env["REPO"], "${{ github.repository }}")
+	wantString(t, "level step SHA", env["SHA"], "${{ github.sha }}")
 
-	wantSubstrings(t, "finger resolution",
-		finger.Run,
+	wantSubstrings(t, "level resolution",
+		level.Run,
 		// First association wins — merge and squash both land one.
-		"gh api \"repos/$REPO/commits/$SHA/pulls\" --jq '.[0].head.ref'",
-		// D14's three fingers, each arm carrying its line and start.
-		"pinky-finger/*)", "ring-finger/*)", "index-finger/*)",
+		`gh api "repos/$REPO/commits/$SHA/pulls"`,
+		// D14's three fingers as short prefixes, prefix arm first.
+		`pinky/*|ring/*|index/*) level=${branch%%/*}`,
+		// Label fallback over the same three names.
+		`select(. == "pinky" or . == "ring" or . == "index")`,
+		// The direct-push floor: pinky by default.
+		"level=pinky",
+		// The step publishes its choice to the tag step.
+		`echo "level=$level" >> "$GITHUB_OUTPUT"`,
 	)
-	for _, m := range []struct{ branch, line, start string }{
-		{"pinky-finger/*", "0.0", "v0.0.1"},
-		{"ring-finger/*", "0.1", "v0.1.0"},
-		{"index-finger/*", "1.0", "v1.0.0"},
-	} {
-		re := regexp.MustCompile(regexp.QuoteMeta(m.branch) + `\)\s*line="` + regexp.QuoteMeta(m.line) +
-			`";\s*start="` + regexp.QuoteMeta(m.start) + `"`)
-		if !re.MatchString(finger.Run) {
-			t.Errorf("finger arm %s: no line=%q start=%q mapping found in the resolution step", m.branch, m.line, m.start)
-		}
-	}
-	// The fall-through arm documents a non-finger merge and releases
-	// nothing: notice + exit 0 on one line.
-	if !regexp.MustCompile(`\*\).*::notice::.*exit 0`).MatchString(finger.Run) {
-		t.Error("finger resolution: the non-finger case arm lacks a ::notice:: + exit 0 fall-through")
-	}
 }
 
-// Tags are v-prefixed and the arithmetic stays inside the finger's own
-// line: the start version when the line is empty, the line's highest
-// v-tag plus one otherwise, and the release is created from the finger
-// step's output — never a literal, never a bare tag.
+// Tags are v-prefixed and the arithmetic stays inside the level's own
+// finger line: the start version when the line is empty, the line's
+// highest v-tag plus one otherwise, claimed through exactly one
+// `gh release create` behind a re-fetch retry (idempotent on an
+// already-tagged HEAD), and the release targets the landed commit —
+// never a literal, never a bare tag.
 func TestReleaseTagsAreVPrefixedPerFingerLine(t *testing.T) {
 	_, jobs := loadWorkflow(t)
 	rel, ok := jobs["release"]
 	if !ok {
 		t.Fatalf("%s defines no release job", workflowPath)
 	}
-	finger := stepWhoseRun(t, rel, "release", "commits/$SHA/pulls")
+	tag := stepWhoseRun(t, rel, "release", "gh release create")
+
+	env := stringMap(t, tag.Env, "tag step env")
+	wantString(t, "tag LEVEL source", env["LEVEL"], "${{ steps.level.outputs.level }}")
+	wantString(t, "tag SHA source", env["SHA"], "${{ github.sha }}")
 
 	// Per-line starts: a line's first release is its floor.
-	wantSubstrings(t, "finger line starts", finger.Run, `start="v0.0.1"`, `start="v0.1.0"`, `start="v1.0.0"`)
-	// The arithmetic reads only its own line's tags, newest first.
-	wantSubstrings(t, "finger tag listing", finger.Run, `git tag -l "v$line.*"`, `--sort=-v:refname`)
-	// Per-line patch regexes: a pinky bump never reads a ring tag.
-	wantSubstrings(t, "finger line regexes", finger.Run,
-		`pat='^v0\.0\.([0-9]+)$'`, `pat='^v0\.1\.([0-9]+)$'`, `pat='^v1\.0\.([0-9]+)$'`)
-	wantSubstrings(t, "finger bump arithmetic", finger.Run, `tag="$start"`, `BASH_REMATCH[1] + 1`)
+	wantSubstrings(t, "finger line starts", tag.Run, `start="v0.0.1"`, `start="v0.1.0"`, `start="v1.0.0"`)
+	// Per-line case arms: the level maps to its line, start and pattern
+	// together — a pinky bump never reads a ring tag.
+	for _, m := range []struct{ level, line, start, pat string }{
+		{"pinky", "0.0", "v0.0.1", `^v0\.0\.([0-9]+)$`},
+		{"ring", "0.1", "v0.1.0", `^v0\.1\.([0-9]+)$`},
+		{"index", "1.0", "v1.0.0", `^v1\.0\.([0-9]+)$`},
+	} {
+		re := regexp.MustCompile(regexp.QuoteMeta(m.level) + `\)\s*line="` + regexp.QuoteMeta(m.line) +
+			`";\s*start="` + regexp.QuoteMeta(m.start) + `";\s*pat='` + regexp.QuoteMeta(m.pat) + `'`)
+		if !re.MatchString(tag.Run) {
+			t.Errorf("level %s: no line=%q start=%q pat=%q arm found in the tag step", m.level, m.line, m.start, m.pat)
+		}
+	}
+	// The arithmetic reads only its own line's tags, newest first, and
+	// bumps BASH_REMATCH[1] from the start version when the line is empty.
+	wantSubstrings(t, "finger tag listing", tag.Run, `git tag -l "v$line.*"`, `--sort=-v:refname`)
+	wantSubstrings(t, "finger bump arithmetic", tag.Run, `tag="$start"`, `BASH_REMATCH[1] + 1`)
 
-	create := stepWhoseRun(t, rel, "release", "gh release create")
-	env := stringMap(t, create.Env, "tag-and-release env")
-	wantString(t, "release TAG source", env["TAG"], "${{ steps.finger.outputs.tag }}")
-	wantString(t, "release SHA source", env["SHA"], "${{ github.sha }}")
+	// Idempotent re-run plus the tag-claim retry: an already-tagged HEAD
+	// exits done, a claimed name is re-fetched and recomputed, bounded
+	// at three attempts.
+	wantSubstrings(t, "tag claim retry", tag.Run,
+		"for attempt in 1 2 3", "git fetch --tags origin", "git tag --points-at HEAD",
+	)
+
 	// The one release invocation goes through the computed v-tag and
 	// targets the merged commit.
-	if !strings.Contains(create.Run, `gh release create "$TAG" --target "$SHA"`) {
-		t.Error(`tag-and-release step: no gh release create "$TAG" --target "$SHA" line`)
+	if !strings.Contains(tag.Run, `gh release create "$tag" --target "$SHA"`) {
+		t.Error(`tag step: no gh release create "$tag" --target "$SHA" line`)
 	}
-	if n := strings.Count(finger.Run+create.Run, "gh release create"); n != 1 {
-		t.Errorf("%d `gh release create` invocations across the release job, want exactly 1", n)
+	if n := strings.Count(tag.Run, "gh release create"); n != 1 {
+		t.Errorf("%d `gh release create` invocations in the tag step, want exactly 1", n)
 	}
-	// Both tag-consuming steps (release + badge) stay gated on the
-	// finger step actually producing a tag.
-	wantString(t, "tag-and-release step if", create.If, "steps.finger.outputs.tag != ''")
+	// The badge stays gated on the tag step actually producing a tag.
 	badge := stepWhoseRun(t, rel, "release", "release.svg")
-	wantString(t, "release badge step if", badge.If, "steps.finger.outputs.tag != ''")
+	wantString(t, "release badge step if", badge.If, "steps.tag.outputs.tag != ''")
 }
 
 // Every bot commit carries [skip ci] and every push lands on the
@@ -439,7 +518,7 @@ func TestBothBadgesPushThumb(t *testing.T) {
 	cov := stepWhoseRun(t, test, "test", "coverage.svg")
 	relBadge := stepWhoseRun(t, rel, "release", "release.svg")
 	wantString(t, "coverage badge step if", cov.If, "github.ref == 'refs/heads/thumb'")
-	wantString(t, "release badge step if", relBadge.If, "steps.finger.outputs.tag != ''")
+	wantString(t, "release badge step if", relBadge.If, "steps.tag.outputs.tag != ''")
 	// On the push-branches-thumb trigger GITHUB_REF_NAME is always
 	// thumb, which is what both badge pushes rely on; the pushes
 	// themselves are pinned verbatim in TestEveryBotCommitCarriesSkipCI.
@@ -457,17 +536,21 @@ func TestDocsPinTheReleaseContract(t *testing.T) {
 	d15 := specSection(t, string(spec), "D15 — Semver is a GitHub workflow")
 	// final stage of the thumb pipeline, named as such; the v-prefix is
 	// the Go module proxy requirement; the three tokens are the
-	// per-line starts; the install path is what the tags serve.
+	// per-line starts; the gate is the prefix-or-label declaration; the
+	// install path is what the tags serve.
 	wantSubstrings(t, "D15",
 		d15,
 		"needs: test",
 		"final stage",
 		"v-prefixed",
 		"v0.0.1", "v0.1.0", "v1.0.0",
+		"branch prefix",
+		"label",
+		"release-level",
 		"go install github.com/daedalus-automaton/hands@latest",
 	)
 	d14 := specSection(t, string(spec), "D14 — Finger branching")
-	wantSubstrings(t, "D14", d14, "the default branch", "pinky-finger", "ring-finger", "index-finger")
+	wantSubstrings(t, "D14", d14, "the default branch", "`pinky/", "`ring/", "`index/")
 
 	readme, err := os.ReadFile(readmePath)
 	if err != nil {
