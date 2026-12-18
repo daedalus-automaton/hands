@@ -41,7 +41,7 @@ const (
 	maxFrameBytes = 64 << 20
 )
 
-// The envelope's op vocabulary (§5.1): three caller frames, one hands
+// The envelope's op vocabulary (§5.1): four caller frames, one hands
 // frame. The event frame wraps the exact protocol.Event (D9) — its
 // round_id and seq are the frame's facts, so they are not duplicated at
 // the envelope level.
@@ -49,6 +49,7 @@ const (
 	opStart  = "start"
 	opCancel = "cancel"
 	opAttach = "attach"
+	opStatus = "status"
 	opEvent  = "event"
 )
 
@@ -168,6 +169,8 @@ func (c *client) dispatch(f inFrame) {
 			after = *f.AfterSeq
 		}
 		c.srv.attach(c, f.RoundID, after)
+	case opStatus:
+		c.srv.status(c)
 	default:
 		c.reject(f.RoundID, "serve: unknown op "+strconv.Quote(f.Op))
 	}

@@ -31,7 +31,9 @@
 // Control-plane mistakes (unknown round, evicted buffer, cursor past the
 // end, reused or missing round_id, unknown op, a too-new envelope
 // version) are answered with a connection-local failed event carrying
-// seq -1: typed, never buffered, never part of any round's history.
+// seq -1: typed, never buffered, never part of any round's history. The
+// same channel carries the status op's registry snapshot: a typed
+// round_status event, seq -1, connection-local like a reject.
 package serve
 
 import (
@@ -43,6 +45,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -314,6 +317,35 @@ func (s *Server) cancel(c *client, id string) {
 	if !r.cancelIfLive(errCancelRequest) {
 		c.reject(id, "serve: round "+id+" already finished")
 	}
+}
+
+// status answers a status frame: a typed snapshot of the round registry
+// — every registered round with its id, live-or-finished (done), and
+// event count — so a driver can ask "is this id still running" and
+// "what is live" without a side-effect-bearing probe (§5.1). Evicted
+// rounds are not listed; finished-but-kept rounds are, with live false.
+// Like every control-plane answer it is connection-local — seq -1,
+// never buffered into any round's history — and it carries no terminal
+// kind, so a driver riding only for a terminal keeps waiting past it.
+func (s *Server) status(c *client) {
+	s.mu.Lock()
+	rounds := make([]protocol.StatusRound, 0, len(s.rounds))
+	for _, r := range s.rounds {
+		r.mu.Lock()
+		rounds = append(rounds, protocol.StatusRound{
+			ID:     r.id,
+			Live:   !r.done,
+			Events: int64(len(r.events)),
+		})
+		r.mu.Unlock()
+	}
+	s.mu.Unlock()
+	slices.SortFunc(rounds, func(a, b protocol.StatusRound) int { return strings.Compare(a.ID, b.ID) })
+	c.offer(protocol.Event{
+		Seq:     -1,
+		Kind:    protocol.EventStatus,
+		Payload: protocol.StatusPayload{Rounds: rounds},
+	})
 }
 
 // round is one running or finished round: the event buffer that attach

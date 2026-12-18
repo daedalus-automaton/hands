@@ -79,6 +79,23 @@ type FailedPayload struct {
 	Reason string `json:"reason"`
 }
 
+// StatusRound is one serve-registry row in a StatusPayload: the round's
+// id, whether it is still live (false = its terminal is buffered), and
+// how many events its buffer holds.
+type StatusRound struct {
+	ID     string `json:"id"`
+	Live   bool   `json:"live"`
+	Events int64  `json:"events"`
+}
+
+// StatusPayload rides EventStatus: the serve registry's snapshot (§5.1).
+// It answers a `status` frame with one connection-local event — seq -1,
+// never buffered into any round's history — listing every registered
+// round; rounds whose buffers were evicted are not listed.
+type StatusPayload struct {
+	Rounds []StatusRound `json:"rounds"`
+}
+
 // The failure classes a FailedPayload may carry. Provider deaths use the
 // taxonomy names (§2.1); loop deaths use the loop's own declared classes.
 const (
